@@ -1,0 +1,7 @@
+{
+  "extName": { "message": "Omni Browser Agent: AI Automation for Any Model" },
+  "extShortName": { "message": "Omni Agent" },
+  "extDescription": { "message": "AI agent in your side panel: browse, click and fill forms with any model. Cloud APIs, local AI or MCP tools like Claude Code." },
+  "actionTitle": { "message": "Open Omni Browser Agent" },
+  "cmdOpen": { "message": "Open the Omni panel" }
+}

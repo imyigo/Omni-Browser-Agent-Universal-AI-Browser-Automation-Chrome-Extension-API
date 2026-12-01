@@ -1,0 +1,315 @@
+import { TOOL_DEFS } from './lib/tool-defs.js';
+import { executeTool, describeTarget } from './lib/tools.js';
+import { needsApproval } from './lib/agent.js';
+import { loadSettings } from './lib/storage.js';
+
+const VERSION = chrome.runtime.getManifest().version;
+
+// ------------------------------------------------------------------ side panel + menus
+
+async function setup() {
+  await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  chrome.contextMenus.removeAll(() => {
+    chrome.contextMenus.create({ id: 'omni-ask', title: 'Omni\'ye sor: “%s”', contexts: ['selection'] });
+    chrome.contextMenus.create({ id: 'omni-summarize', title: 'Omni ile bu sayfayı özetle', contexts: ['page'] });
+  });
+  chrome.alarms.create('omni-bridge', { periodInMinutes: 0.5 });
+}
+chrome.runtime.onInstalled.addListener(setup);
+chrome.runtime.onStartup.addListener(setup);
+
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  const prompt =
+    info.menuItemId === 'omni-ask'
+      ? `Bu sayfada seçtiğim metinle ilgili: “${info.selectionText}”\n\n`
+      : 'Bu sayfayı özetle.';
+  const autoSend = info.menuItemId === 'omni-summarize';
+  // open() must run synchronously inside the user gesture.
+  chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  await chrome.storage.session.set({ pendingPrompt: { text: prompt, autoSend, windowId: tab.windowId, at: Date.now() } });
+});
+
+// ------------------------------------------------------------------ messages from the side panel
+
+chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+  if (!msg || typeof msg !== 'object') return;
+  if (msg.type === 'tool') {
+    executeTool(msg.name, msg.input, msg.ctx || {}).then(sendResponse);
+    return true;
+  }
+  if (msg.type === 'describe') {
+    describeTarget(msg.name, msg.input, msg.ctx || {}).then(sendResponse);
+    return true;
+  }
+  if (msg.type === 'bridge-status') {
+    sendResponse(bridgeStatus());
+    return;
+  }
+  if (msg.type === 'settings-changed') {
+    if (ws && ws.readyState === WebSocket.OPEN && currentUrl === targetUrlCache) sendHello(ws);
+    reconnectSoon(100);
+    return;
+  }
+});
+
+// ------------------------------------------------------------------ MCP bridge (WebSocket client)
+// The local mcp/server.js broker accepts this connection and forwards tool calls from any MCP client
+// (Claude Code, Codex, Cursor, Antigravity, Claude Desktop…) or HTTP. It also runs "local AI" agents
+// (CLI tools installed on this computer) on behalf of the side panel.
+
+let ws = null;
+let state = 'off'; // off | connecting | on | error
+let lastError = '';
+let retryTimer = null;
+let retryDelay = 1000;
+let pingTimer = null;
+let currentUrl = '';
+let targetUrlCache = '';
+let selfId = '';
+let browserList = [];
+let agents = null;
+let serverPath = '';
+const OS_NAMES = { win: 'Windows', mac: 'macOS', linux: 'Linux', cros: 'ChromeOS', android: 'Android' };
+const activity = []; // recent external calls
+
+function bridgeStatus() {
+  return { state, error: lastError, url: currentUrl.replace(/token=[^&]*/, 'token=…'), activity: activity.slice(-30), selfId, browsers: browserList, agents, serverPath, extensionId: chrome.runtime.id };
+}
+
+function broadcast() {
+  chrome.runtime.sendMessage({ type: 'bridge-update', status: bridgeStatus() }).catch(() => {});
+  chrome.action.setBadgeText({ text: state === 'on' ? 'MCP' : '' }).catch(() => {});
+  chrome.action.setBadgeBackgroundColor({ color: '#16a34a' }).catch(() => {});
+}
+
+function closeSocket() {
+  clearInterval(pingTimer);
+  pingTimer = null;
+  if (ws) {
+    ws.onclose = ws.onerror = ws.onmessage = ws.onopen = null;
+    try {
+      ws.close();
+    } catch {}
+  }
+  ws = null;
+}
+
+function reconnectSoon(ms) {
+  clearTimeout(retryTimer);
+  retryTimer = setTimeout(connectBridge, ms);
+}
+
+function modelLabel(s) {
+  const p = s.profiles.find((x) => x.id === (s.browserDefaultProfileId || s.activeProfileId)) || s.profiles[0];
+  if (!p) return '';
+  return p.kind === 'local' ? `${p.name}${p.model && p.model !== 'default' ? ' · ' + p.model : ''} (yerel)` : `${p.model || p.name} (${p.name})`;
+}
+
+async function sendHello(sock) {
+  const s = await loadSettings();
+  const info = await chrome.runtime.getPlatformInfo().catch(() => ({}));
+  if (sock.readyState !== WebSocket.OPEN) return;
+  sock.send(
+    JSON.stringify({
+      type: 'hello',
+      version: VERSION,
+      browser: { id: s.browserId, os: info.os || '', ua: navigator.userAgent, label: (s.mcp.label || '').trim() || `Chrome · ${OS_NAMES[info.os] || info.os || 'PC'}`, model: modelLabel(s) },
+      tools: TOOL_DEFS,
+    }),
+  );
+}
+
+async function connectBridge() {
+  clearTimeout(retryTimer);
+  const s = await loadSettings();
+  const mcp = s.mcp;
+  const target = mcp.enabled && mcp.url ? (mcp.token ? `${mcp.url}${mcp.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(mcp.token)}` : mcp.url) : '';
+  targetUrlCache = target;
+  if (!target) {
+    closeSocket();
+    state = 'off';
+    lastError = '';
+    currentUrl = '';
+    browserList = [];
+    broadcast();
+    return;
+  }
+  if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) && target === currentUrl) return;
+  closeSocket();
+  currentUrl = target;
+  state = 'connecting';
+  broadcast();
+  let sock;
+  try {
+    sock = new WebSocket(target);
+  } catch (e) {
+    state = 'error';
+    lastError = e.message;
+    broadcast();
+    return reconnectSoon(retryDelay);
+  }
+  ws = sock;
+  sock.onopen = async () => {
+    state = 'on';
+    lastError = '';
+    retryDelay = 1000;
+    await sendHello(sock);
+    pingTimer = setInterval(() => {
+      if (sock.readyState === WebSocket.OPEN) sock.send('{"type":"ping"}'); // also keeps the service worker alive
+    }, 20000);
+    broadcast();
+  };
+  sock.onmessage = async (ev) => {
+    let msg;
+    try {
+      msg = JSON.parse(ev.data);
+    } catch {
+      return;
+    }
+    if (msg.type === 'call') handleCall(sock, msg);
+    else if (msg.type === 'welcome') {
+      selfId = msg.id;
+      serverPath = msg.serverPath || '';
+      broadcast();
+    } else if (msg.type === 'browsers') {
+      browserList = msg.browsers || [];
+      selfId = msg.self || selfId;
+      broadcast();
+    } else if (msg.type === 'agents') {
+      agents = msg.agents || [];
+      broadcast();
+    } else if (msg.type === 'agent-event') {
+      const run = localRuns.get(msg.runId);
+      if (run) {
+        try {
+          run.port.postMessage({ type: 'event', runId: msg.runId, event: msg.event });
+        } catch {}
+        if (msg.event?.kind === 'done') localRuns.delete(msg.runId);
+      }
+    } else if (msg.type === 'reload') {
+      chrome.runtime.reload();
+    } else if (msg.type === 'error') {
+      lastError = msg.message || 'Broker error';
+      broadcast();
+    }
+  };
+  sock.onerror = () => {
+    lastError = 'Köprüye bağlanılamadı. Bilgisayarda Omni köprüsü (mcp/server.js) çalışıyor mu?';
+  };
+  sock.onclose = (ev) => {
+    clearInterval(pingTimer);
+    if (ws !== sock) return;
+    ws = null;
+    state = 'error';
+    if (ev.code === 4001) lastError = `Köprü bu eklentiyi tanımadı. Bilgisayarda bir kez "node mcp/server.js trust ${chrome.runtime.id}" çalıştır ya da Ayarlar'a token gir (node mcp/server.js token).`;
+    for (const [runId, run] of localRuns) {
+      try {
+        run.port.postMessage({ type: 'event', runId, event: { kind: 'done', error: 'Köprü bağlantısı koptu.' } });
+      } catch {}
+    }
+    localRuns.clear();
+    broadcast();
+    retryDelay = Math.min(retryDelay * 2, 30000);
+    reconnectSoon(retryDelay);
+  };
+}
+
+async function handleCall(sock, msg) {
+  const started = Date.now();
+  const entry = { id: msg.id, name: msg.name, input: summarize(msg.input), at: started, client: msg.client || 'mcp' };
+  activity.push(entry);
+  if (activity.length > 100) activity.shift();
+  broadcast();
+  let result;
+  const runId = String(msg.client || '').startsWith('local:') ? msg.client.slice(6) : null;
+  const run = runId ? localRuns.get(runId) : null;
+  const ctx = { source: 'mcp', windowId: run?.windowId };
+  if (run) {
+    // Local-AI runs started from the side panel follow the panel's permission mode.
+    const call = { id: msg.id, name: msg.name, input: msg.input || {} };
+    const preview = await describeTarget(msg.name, msg.input || {}, ctx).catch(() => null);
+    if (needsApproval(run.mode, call, preview, run.alwaysAllowed)) {
+      const decision = await askPanel(run, call, preview);
+      if (decision === 'always') run.alwaysAllowed.add(call.name);
+      if (decision !== 'allow' && decision !== 'always') {
+        result = { content: [{ type: 'text', text: 'The user declined this action. Do not retry it; ask the user how to proceed or choose another approach.' }], isError: true };
+      }
+    }
+  }
+  if (!result) result = await executeTool(msg.name, msg.input || {}, ctx);
+  entry.ok = !result.isError;
+  entry.ms = Date.now() - started;
+  if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ type: 'result', id: msg.id, result }));
+  broadcast();
+}
+
+function summarize(input) {
+  try {
+    const s = JSON.stringify(input || {});
+    return s.length > 160 ? s.slice(0, 159) + '…' : s;
+  } catch {
+    return '';
+  }
+}
+
+chrome.alarms.onAlarm.addListener((a) => {
+  if (a.name === 'omni-bridge' && (!ws || ws.readyState === WebSocket.CLOSED)) connectBridge();
+});
+
+// ------------------------------------------------------------------ local AI runs (side panel <-> broker)
+
+const localRuns = new Map(); // runId -> { port, mode, alwaysAllowed:Set, windowId, approvals: Map }
+
+function askPanel(run, call, preview) {
+  return new Promise((resolve) => {
+    const key = call.id;
+    run.approvals.set(key, resolve);
+    try {
+      run.port.postMessage({ type: 'approve', key, call, preview });
+    } catch {
+      run.approvals.delete(key);
+      resolve('deny');
+    }
+  });
+}
+
+chrome.runtime.onConnect.addListener((port) => {
+  if (port.name !== 'omni-local') return;
+  const mine = new Set();
+  port.onMessage.addListener(async (msg) => {
+    if (msg.type === 'run') {
+      if (!ws || ws.readyState !== WebSocket.OPEN) {
+        port.postMessage({ type: 'event', runId: msg.runId, event: { kind: 'done', error: 'Yerel AI modu için Omni köprüsü gerekli. Bilgisayarda "node mcp/server.js broker" çalıştır (ya da bir AI aracı onu başlatsın).' } });
+        return;
+      }
+      localRuns.set(msg.runId, { port, mode: msg.mode || 'risky', alwaysAllowed: new Set(msg.alwaysAllowed || []), windowId: msg.windowId, approvals: new Map() });
+      mine.add(msg.runId);
+      ws.send(JSON.stringify({ type: 'agent-run', runId: msg.runId, agent: msg.agent, model: msg.model, prompt: msg.prompt, sessionId: msg.sessionId, system: msg.system, history: msg.history }));
+    } else if (msg.type === 'stop') {
+      const run = localRuns.get(msg.runId);
+      if (run) for (const r of run.approvals.values()) r('deny');
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId: msg.runId }));
+    } else if (msg.type === 'approval') {
+      for (const run of localRuns.values()) {
+        const r = run.approvals.get(msg.key);
+        if (r) {
+          run.approvals.delete(msg.key);
+          r(msg.decision);
+        }
+      }
+    } else if (msg.type === 'detect') {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agents-detect', refresh: !!msg.refresh }));
+      else port.postMessage({ type: 'detect-failed' });
+    }
+  });
+  port.onDisconnect.addListener(() => {
+    for (const runId of mine) {
+      const run = localRuns.get(runId);
+      if (run) for (const r of run.approvals.values()) r('deny');
+      localRuns.delete(runId);
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId }));
+    }
+  });
+});
+
+connectBridge();
