@@ -172,3 +172,6 @@ Test kendi portunda (17399) çalışır; gerçek köprüye ve senin Chrome'una d
 - Ajan döngüsü yan panelde çalışır; panel kapanırsa devam eden görev durur. MCP çağrıları ise panel kapalıyken de çalışır.
 - Yerel AI modunda ekli görsel araca gönderilmez; ajan gerekirse ekran görüntüsünü kendisi alır.
 - Masaüstü uygulamasındaki Claude Code, uygulamanın dışında ayrıca bir kez `login` ister.
+
+## Lisans
+Kod [Apache License 2.0](LICENSE) ile lisanslıdır. "Omni Browser Agent" adı ve logosu bu lisansa dahil değildir (bkz. [NOTICE](NOTICE)); çatallar (fork) ve yeniden dağıtımlar farklı bir ad ve simge kullanmalıdır.

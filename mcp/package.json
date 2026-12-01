@@ -3,7 +3,11 @@
   "version": "1.0.0",
   "description": "MCP server + local broker that lets any AI tool drive Chrome through the Omni Browser Agent extension.",
   "main": "server.js",
-  "bin": { "omni-browser-mcp": "server.js" },
-  "engines": { "node": ">=22" },
-  "license": "MIT"
+  "bin": {
+    "omni-browser-mcp": "server.js"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "license": "Apache-2.0"
 }
