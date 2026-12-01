@@ -13,6 +13,7 @@ export const DEFAULT_SETTINGS = {
   browserDefaultProfileId: null, // the model this browser "feeds from" (shown to MCP clients)
   showCursor: true,
   humanPace: true, // natural mouse paths and per-character typing
+  language: 'auto', // 'auto' follows Chrome's UI language
   schema: 2,
 };
 
@@ -95,7 +96,7 @@ export async function saveConversation(conv) {
   conv.updatedAt = Date.now();
   const stored = { ...conv, alwaysAllowed: [...(conv.alwaysAllowed || [])] };
   const index = await listConversations();
-  const entry = { id: conv.id, title: conv.title || 'Yeni sohbet', updatedAt: conv.updatedAt };
+  const entry = { id: conv.id, title: conv.title || '', updatedAt: conv.updatedAt };
   const next = [entry, ...index.filter((e) => e.id !== conv.id)];
   const drop = next.slice(MAX_CONVS);
   await chrome.storage.local.set({ ['conv:' + conv.id]: stored, convIndex: next.slice(0, MAX_CONVS) });

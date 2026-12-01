@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="tr">
+<html lang="en">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1" />
@@ -11,21 +11,21 @@
     <header class="topbar">
       <div class="brand">
         <span class="logo"><span></span></span>
-        <button id="modelBtn" class="model-btn" title="Model seç">
-          <span id="modelName">Model seç</span>
+        <button id="modelBtn" class="model-btn" data-i18n-title="model.pick">
+          <span id="modelName" data-i18n="model.pick"></span>
           <svg viewBox="0 0 24 24" class="chev"><path d="M6 9l6 6 6-6"/></svg>
         </button>
         <div id="modelMenu" class="menu hidden"></div>
       </div>
       <div class="actions">
-        <span id="bridgeDot" class="bridge-dot" title="MCP köprüsü kapalı"></span>
-        <button class="icon-btn" id="newChatBtn" title="Yeni sohbet">
+        <span id="bridgeDot" class="bridge-dot" data-i18n-title="bridge.off"></span>
+        <button class="icon-btn" id="newChatBtn" data-i18n-title="btn.newChat">
           <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
         </button>
-        <button class="icon-btn" id="historyBtn" title="Geçmiş">
+        <button class="icon-btn" id="historyBtn" data-i18n-title="btn.history">
           <svg viewBox="0 0 24 24"><path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/></svg>
         </button>
-        <button class="icon-btn" id="settingsBtn" title="Ayarlar">
+        <button class="icon-btn" id="settingsBtn" data-i18n-title="btn.settings">
           <svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/></svg>
         </button>
       </div>
@@ -42,19 +42,19 @@
       </div>
       <div class="composer">
         <div id="attachments" class="attachments"></div>
-        <textarea id="input" rows="1" placeholder="Omni'ye bir görev ver… (Enter gönderir, Shift+Enter yeni satır)"></textarea>
+        <textarea id="input" rows="1" data-i18n-ph="input.placeholder"></textarea>
         <div class="composer-row">
           <div class="left">
-            <button class="chip-btn" id="shotBtn" title="Mesaja bu sekmenin ekran görüntüsünü ekle">
+            <button class="chip-btn" id="shotBtn" data-i18n-title="btn.shot">
               <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
             </button>
-            <select id="modeSelect" class="mode-select" title="İzin modu">
-              <option value="risky">Riskli işlemlerde sor</option>
-              <option value="ask">Her işlemde sor</option>
-              <option value="auto">Sormadan çalış</option>
+            <select id="modeSelect" class="mode-select" data-i18n-title="mode.title">
+              <option value="risky" data-i18n="mode.risky"></option>
+              <option value="ask" data-i18n="mode.ask"></option>
+              <option value="auto" data-i18n="mode.auto"></option>
             </select>
           </div>
-          <button id="sendBtn" class="send-btn" title="Gönder">
+          <button id="sendBtn" class="send-btn" data-i18n-title="btn.send">
             <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
             <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
           </button>
@@ -65,90 +65,98 @@
     <!-- History drawer -->
     <aside id="historyPanel" class="drawer hidden">
       <div class="drawer-head">
-        <h2>Geçmiş</h2>
-        <button class="icon-btn" data-close="historyPanel" title="Kapat"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <h2 data-i18n="hist.title"></h2>
+        <button class="icon-btn" data-close="historyPanel" data-i18n-title="btn.close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
-      <input id="historySearch" class="search" placeholder="Sohbetlerde ara…" />
+      <input id="historySearch" class="search" data-i18n-ph="hist.search" />
       <div id="historyList" class="history-list"></div>
     </aside>
 
     <!-- Settings -->
     <section id="settingsPanel" class="sheet hidden">
       <div class="drawer-head">
-        <h2>Ayarlar</h2>
-        <button class="icon-btn" data-close="settingsPanel" title="Kapat"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <h2 data-i18n="set.title"></h2>
+        <button class="icon-btn" data-close="settingsPanel" data-i18n-title="btn.close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="sheet-body">
         <section class="card">
           <div class="card-head">
-            <h3>Bu tarayıcı · Yönlendirici</h3>
+            <h3 data-i18n="set.browserCard"></h3>
           </div>
-          <p class="muted">Her Chrome profili kendi adıyla köprüye bağlanır. Harici AI araçları (MCP) tarayıcıyı bu adla seçer ve hangi modelden beslendiğini görür.</p>
-          <label class="field"><span>Bu tarayıcının adı</span><input id="mcpLabel" placeholder="Örn. Ofis • iş profili" /></label>
-          <label class="field"><span>Bu tarayıcıyı besleyen model</span><select id="setDefaultProfile"></select></label>
-          <label class="check"><input type="checkbox" id="setShowCursor" /> Ajan çalışırken imleci ve turuncu çerçeveyi sayfada göster</label>
-          <label class="check"><input type="checkbox" id="setHumanPace" /> İnsan hızında çalış (fare doğal yolda gider, yazı harf harf yazılır)</label>
-          <div class="cap-title">Köprüye bağlı tarayıcılar</div>
+          <p class="muted" data-i18n="set.browserHelp"></p>
+          <label class="field"><span data-i18n="set.browserName"></span><input id="mcpLabel" data-i18n-ph="set.browserNamePh" /></label>
+          <label class="field"><span data-i18n="set.defaultModel"></span><select id="setDefaultProfile"></select></label>
+          <label class="check"><input type="checkbox" id="setShowCursor" /> <span data-i18n="set.showCursor"></span></label>
+          <label class="check"><input type="checkbox" id="setHumanPace" /> <span data-i18n="set.humanPace"></span></label>
+          <div class="cap-title" data-i18n="set.connected"></div>
           <div id="browserList" class="browser-list"></div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h3>Sistemdeki AI'lar</h3>
-            <button id="detectBtn" class="btn sm">Tara</button>
+            <h3 data-i18n="set.aiCard"></h3>
+            <button id="detectBtn" class="btn sm" data-i18n="set.scan"></button>
           </div>
-          <p class="muted"><b>Yerel AI modu:</b> bilgisayarında kurulu Claude Code, Codex veya Gemini CLI, API anahtarı olmadan kendi girişinle bu tarayıcıyı yönetir. Ollama / LM Studio yerel model sunucusu olarak eklenir; Antigravity, Cursor gibi uygulamalar MCP ile bağlanır.</p>
+          <p class="muted" data-i18n="set.aiHelp"></p>
           <div id="agentList" class="agent-list"></div>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h3>API modelleri</h3>
+            <h3 data-i18n="set.apiCard"></h3>
             <div class="row gap">
               <select id="addPreset"></select>
-              <button id="addProfileBtn" class="btn primary sm">Ekle</button>
+              <button id="addProfileBtn" class="btn primary sm" data-i18n="set.add"></button>
             </div>
           </div>
-          <p class="muted">Her türlü modeli bağlayabilirsin: Anthropic, OpenAI, Gemini, OpenRouter, Groq, DeepSeek, Mistral, xAI, Ollama, LM Studio ya da OpenAI/Anthropic uyumlu herhangi bir uç nokta. Anahtarlar yalnızca bu cihazda saklanır.</p>
+          <p class="muted" data-i18n="set.apiHelp"></p>
           <div id="profileList" class="profile-list"></div>
         </section>
 
         <section class="card">
-          <h3>Ajan davranışı</h3>
+          <h3 data-i18n="set.agentCard"></h3>
           <label class="field">
-            <span>İzin modu</span>
-            <select id="setMode">
-              <option value="risky">Riskli işlemlerde sor (önerilen)</option>
-              <option value="ask">Her işlemde sor</option>
-              <option value="auto">Sormadan çalış</option>
+            <span data-i18n="set.language"></span>
+            <select id="setLanguage">
+              <option value="auto" data-i18n="set.langAuto"></option>
+              <option value="en">English</option>
+              <option value="tr">Türkçe</option>
             </select>
           </label>
           <label class="field">
-            <span>Bir görevde en fazla adım</span>
+            <span data-i18n="set.mode"></span>
+            <select id="setMode">
+              <option value="risky" data-i18n="mode.riskyRec"></option>
+              <option value="ask" data-i18n="mode.ask"></option>
+              <option value="auto" data-i18n="mode.auto"></option>
+            </select>
+          </label>
+          <label class="field">
+            <span data-i18n="set.maxSteps"></span>
             <input id="setMaxSteps" type="number" min="1" max="200" />
           </label>
           <label class="field">
-            <span>Özel talimatlar (her görevde modele eklenir)</span>
-            <textarea id="setInstructions" rows="4" placeholder="Örn. Bana Türkçe ve kısa cevap ver. Ödeme sayfalarında dur."></textarea>
+            <span data-i18n="set.instructions"></span>
+            <textarea id="setInstructions" rows="4" data-i18n-ph="set.instructionsPh"></textarea>
           </label>
         </section>
 
         <section class="card">
           <div class="card-head">
-            <h3>Harici AI araçları (MCP köprüsü)</h3>
+            <h3 data-i18n="set.mcpCard"></h3>
             <label class="switch"><input type="checkbox" id="mcpEnabled" /><span></span></label>
           </div>
-          <p class="muted">Açıkken Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Claude Desktop gibi MCP destekli araçlar bu tarayıcıyı kullanabilir; yerel AI modu da bu köprüyle çalışır. Bilgisayarında <code>mcp/server.js</code> çalışıyor olmalı. Bu bilgisayarda token gerekmez, köprü eklentiyi kendisi tanır.</p>
-          <label class="field"><span>Köprü adresi</span><input id="mcpUrl" placeholder="ws://127.0.0.1:17333/extension" /></label>
-          <label class="field"><span>Token <small>(yalnızca uzak bilgisayardaki köprü için)</small></span><input id="mcpToken" type="password" autocomplete="off" placeholder="boş bırak" /></label>
-          <div class="bridge-status"><span id="mcpStatusDot" class="bridge-dot"></span><span id="mcpStatusText">Kapalı</span></div>
+          <p class="muted" data-i18n="set.mcpHelp"></p>
+          <label class="field"><span data-i18n="set.mcpUrl"></span><input id="mcpUrl" placeholder="ws://127.0.0.1:17333/extension" /></label>
+          <label class="field"><span><span data-i18n="set.mcpToken"></span> <small data-i18n="set.mcpTokenHint"></small></span><input id="mcpToken" type="password" autocomplete="off" data-i18n-ph="set.mcpTokenPh" /></label>
+          <div class="bridge-status"><span id="mcpStatusDot" class="bridge-dot"></span><span id="mcpStatusText" data-i18n="bridge.off"></span></div>
           <div id="mcpActivity" class="activity"></div>
         </section>
 
         <section class="card">
-          <h3>Veri</h3>
+          <h3 data-i18n="set.dataCard"></h3>
           <div class="row gap wrap">
-            <button id="clearHistoryBtn" class="btn danger sm">Tüm sohbet geçmişini sil</button>
+            <button id="clearHistoryBtn" class="btn danger sm" data-i18n="set.clearHistory"></button>
           </div>
         </section>
         <p class="muted center small">Omni Browser Agent · <span id="version"></span></p>
@@ -158,36 +166,36 @@
     <!-- Profile editor -->
     <section id="profilePanel" class="sheet hidden">
       <div class="drawer-head">
-        <h2 id="profileTitle">Sağlayıcı</h2>
-        <button class="icon-btn" data-close="profilePanel" title="Kapat"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+        <h2 id="profileTitle" data-i18n="pf.provider"></h2>
+        <button class="icon-btn" data-close="profilePanel" data-i18n-title="btn.close"><svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
       </div>
       <div class="sheet-body">
         <section class="card">
-          <label class="field"><span>Ad</span><input id="pfName" /></label>
+          <label class="field"><span data-i18n="pf.name"></span><input id="pfName" /></label>
           <div id="pfLocalInfo" class="muted hidden"></div>
-          <label class="field api-only"><span>Tür</span><select id="pfPreset"></select></label>
+          <label class="field api-only"><span data-i18n="pf.type"></span><select id="pfPreset"></select></label>
           <label class="field api-only"><span>Base URL</span><input id="pfBaseUrl" placeholder="https://…" /></label>
           <label class="field api-only">
-            <span>API anahtarı</span>
+            <span data-i18n="pf.key"></span>
             <div class="input-group">
               <input id="pfKey" type="password" autocomplete="off" />
-              <button class="btn sm" id="pfKeyToggle" type="button">Göster</button>
+              <button class="btn sm" id="pfKeyToggle" type="button" data-i18n="pf.show"></button>
             </div>
           </label>
           <label class="field">
-            <span>Model</span>
+            <span data-i18n="pf.model"></span>
             <div class="input-group">
-              <input id="pfModel" list="pfModelList" placeholder="model adı" />
-              <button class="btn sm" id="pfFetchModels" type="button">Listele</button>
+              <input id="pfModel" list="pfModelList" data-i18n-ph="pf.modelPh" />
+              <button class="btn sm" id="pfFetchModels" type="button" data-i18n="pf.list"></button>
             </div>
             <datalist id="pfModelList"></datalist>
           </label>
           <div class="grid2 api-only">
-            <label class="field"><span>Maks. çıktı token</span><input id="pfMaxTokens" type="number" placeholder="varsayılan" /></label>
+            <label class="field"><span data-i18n="pf.maxTokens"></span><input id="pfMaxTokens" type="number" data-i18n-ph="pf.default" /></label>
             <label class="field">
-              <span>Efor (destekleyen modeller)</span>
+              <span data-i18n="pf.effort"></span>
               <select id="pfEffort">
-                <option value="">Varsayılan</option>
+                <option value="" data-i18n="pf.effortDefault"></option>
                 <option value="low">low</option>
                 <option value="medium">medium</option>
                 <option value="high">high</option>
@@ -197,14 +205,14 @@
             </label>
           </div>
           <div class="grid2 api-only">
-            <label class="check"><input type="checkbox" id="pfVision" /> Görsel destekli (ekran görüntüsü)</label>
-            <label class="check"><input type="checkbox" id="pfThinking" /> Düşünceyi göster</label>
+            <label class="check"><input type="checkbox" id="pfVision" /> <span data-i18n="pf.vision"></span></label>
+            <label class="check"><input type="checkbox" id="pfThinking" /> <span data-i18n="pf.thinking"></span></label>
           </div>
           <div id="pfTestResult" class="test-result hidden"></div>
           <div class="row gap end">
-            <button id="pfDelete" class="btn danger sm">Sil</button>
-            <button id="pfTest" class="btn sm">Bağlantıyı test et</button>
-            <button id="pfSave" class="btn primary sm">Kaydet</button>
+            <button id="pfDelete" class="btn danger sm" data-i18n="pf.delete"></button>
+            <button id="pfTest" class="btn sm" data-i18n="pf.test"></button>
+            <button id="pfSave" class="btn primary sm" data-i18n="pf.save"></button>
           </div>
         </section>
       </div>

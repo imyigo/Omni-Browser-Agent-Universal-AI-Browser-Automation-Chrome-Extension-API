@@ -1,5 +1,6 @@
 import { TOOL_DEFS, TOOL_RISK } from './tool-defs.js';
 import { streamChat } from './providers.js';
+import { t } from './i18n.js';
 
 const RISKY_WORDS =
   /(sil|delete|remove|kaldır|gönder|send|submit|öde|pay|satın|buy|purchase|checkout|order|sipariş|onayla|confirm|publish|yayınla|paylaş|post|tweet|transfer|abone|subscribe|unsubscribe|iptal|cancel|kaydet|save|apply|başvur|sign\s?up|kayıt ol|log\s?out|çıkış)/i;
@@ -98,7 +99,7 @@ export async function runAgent({ profile, settings, conv, signal, hooks }) {
     const calls = res.content.filter((c) => c.type === 'tool_call');
     if (!calls.length) {
       if (res.stopReason === 'max_tokens' || res.stopReason === 'length' || res.stopReason === 'MAX_TOKENS') {
-        hooks.emit({ type: 'notice', text: 'Yanıt token limitinde kesildi. Ayarlardan "Maks. çıktı" değerini artırabilirsin.' });
+        hooks.emit({ type: 'notice', text: t('chat.maxTokens') });
       }
       return { totals, steps: step + 1 };
     }
@@ -143,6 +144,6 @@ export async function runAgent({ profile, settings, conv, signal, hooks }) {
     await hooks.save();
     if (signal.aborted) throw new DOMException('Aborted', 'AbortError');
   }
-  hooks.emit({ type: 'notice', text: `Adım limiti (${maxSteps}) doldu. Devam etmek için "devam et" yaz.` });
+  hooks.emit({ type: 'notice', text: t('chat.maxSteps', { n: maxSteps }) });
   return { totals, steps: maxSteps };
 }

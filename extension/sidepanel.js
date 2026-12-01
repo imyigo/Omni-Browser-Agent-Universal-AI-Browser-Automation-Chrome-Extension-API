@@ -1,6 +1,7 @@
 import { runAgent } from './lib/agent.js';
 import { PRESETS, listModels, streamChat, kindOf } from './lib/providers.js';
 import { renderMarkdown } from './lib/markdown.js';
+import { t, setLang, applyI18n, locale } from './lib/i18n.js';
 import {
   loadSettings,
   saveSettings,
@@ -87,24 +88,24 @@ function toolLabel(call) {
   const i = call.input || {};
   const target = i.ref ? i.ref : i.coordinate ? `(${i.coordinate.join(', ')})` : '';
   switch (call.name) {
-    case 'read_page': return ['Sayfayı okuyor', i.filter === 'interactive' ? 'etkileşimli öğeler' : ''];
-    case 'find': return ['Arıyor', `“${short(i.query, 40)}”`];
-    case 'get_page_text': return ['Sayfa metnini okuyor', ''];
-    case 'screenshot': return ['Ekran görüntüsü', ''];
-    case 'click': return [i.click_count === 2 ? 'Çift tıklıyor' : 'Tıklıyor', target];
-    case 'type': return ['Yazıyor', `“${short(i.text, 40)}”`];
-    case 'key': return ['Tuşa basıyor', i.keys];
-    case 'form_input': return ['Form alanını dolduruyor', `${i.ref} = “${short(i.value, 30)}”`];
-    case 'scroll': return ['Kaydırıyor', i.direction || i.ref || ''];
-    case 'hover': return ['Üzerine geliyor', target];
-    case 'navigate': return ['Gidiyor', ['back', 'forward', 'reload'].includes(i.url) ? i.url : host(i.url || '')];
-    case 'tabs_list': return ['Sekmeleri listeliyor', ''];
-    case 'tabs_create': return ['Yeni sekme açıyor', i.url ? host(i.url) : ''];
-    case 'tabs_switch': return ['Sekme değiştiriyor', `#${i.tabId}`];
-    case 'tabs_close': return ['Sekme kapatıyor', `#${i.tabId}`];
-    case 'javascript': return ['JavaScript çalıştırıyor', short(i.code, 40)];
-    case 'read_console': return ['Konsolu okuyor', ''];
-    case 'wait': return ['Bekliyor', `${i.seconds}s`];
+    case 'read_page': return [t('tool.read_page'), i.filter === 'interactive' ? t('tool.read_page.interactive') : ''];
+    case 'find': return [t('tool.find'), `“${short(i.query, 40)}”`];
+    case 'get_page_text': return [t('tool.get_page_text'), ''];
+    case 'screenshot': return [t('tool.screenshot'), ''];
+    case 'click': return [i.click_count === 2 ? t('tool.dblclick') : t('tool.click'), target];
+    case 'type': return [t('tool.type'), `“${short(i.text, 40)}”`];
+    case 'key': return [t('tool.key'), i.keys];
+    case 'form_input': return [t('tool.form_input'), `${i.ref} = “${short(i.value, 30)}”`];
+    case 'scroll': return [t('tool.scroll'), i.direction || i.ref || ''];
+    case 'hover': return [t('tool.hover'), target];
+    case 'navigate': return [t('tool.navigate'), ['back', 'forward', 'reload'].includes(i.url) ? i.url : host(i.url || '')];
+    case 'tabs_list': return [t('tool.tabs_list'), ''];
+    case 'tabs_create': return [t('tool.tabs_create'), i.url ? host(i.url) : ''];
+    case 'tabs_switch': return [t('tool.tabs_switch'), `#${i.tabId}`];
+    case 'tabs_close': return [t('tool.tabs_close'), `#${i.tabId}`];
+    case 'javascript': return [t('tool.javascript'), short(i.code, 40)];
+    case 'read_console': return [t('tool.read_console'), ''];
+    case 'wait': return [t('tool.wait'), `${i.seconds}s`];
     default: return [call.name, ''];
   }
 }
@@ -113,6 +114,8 @@ function toolLabel(call) {
 
 async function init() {
   settings = await loadSettings();
+  setLang(settings.language);
+  applyI18n();
   const win = await chrome.windows.getCurrent();
   windowId = win.id;
   $('version').textContent = 'v' + chrome.runtime.getManifest().version + ' · ' + chrome.runtime.id;
@@ -156,7 +159,7 @@ function applyBridge(st) {
   if (settings && !settings.profiles.length && !conv.messages.length && st?.agents) renderConversation();
   const dot = $('bridgeDot');
   dot.className = 'bridge-dot ' + (st?.state || 'off');
-  const labels = { off: 'Köprü kapalı', connecting: 'Köprüye bağlanıyor…', on: 'Köprü bağlı: harici AI araçları ve yerel AI modu kullanılabilir', error: 'Köprü: ' + (st?.error || 'bağlantı yok') };
+  const labels = { off: t('bridge.off'), connecting: t('bridge.connecting'), on: t('bridge.on'), error: t('bridge.error', { error: bridgeError(st) }) };
   dot.title = labels[st?.state || 'off'];
   $('mcpStatusDot').className = 'bridge-dot ' + (st?.state || 'off');
   $('mcpStatusText').textContent = labels[st?.state || 'off'];
@@ -168,6 +171,15 @@ function applyBridge(st) {
     act.appendChild(d);
   }
 }
+// Background sends error codes ({code, id}) so the text follows the panel language.
+function bridgeError(st) {
+  const e = st?.error;
+  if (!e) return t('bridge.noConn');
+  if (e === 'untrusted') return t('bridge.untrusted', { id: st.extensionId || chrome.runtime.id });
+  if (e === 'unreachable') return t('bridge.cannotConnect');
+  return e;
+}
+
 async function refreshBridge() {
   try {
     applyBridge(await chrome.runtime.sendMessage({ type: 'bridge-status' }));
@@ -193,7 +205,9 @@ chrome.storage.onChanged.addListener(async (changes, area) => {
   if (area === 'session' && changes.pendingPrompt?.newValue) checkPendingPrompt();
   // Keep in sync when settings change in another window's panel.
   if (area === 'local' && changes.settings && settings) {
+    const before = settings.language;
     settings = await loadSettings();
+    if (settings.language !== before) relocalize();
     renderModelButton();
     $('modeSelect').value = settings.permissionMode;
   }
@@ -206,8 +220,8 @@ const profileTitle = (p) => (isLocal(p) ? `${p.name}${p.model && p.model !== 'de
 
 function renderModelButton() {
   const p = activeProfile();
-  $('modelName').textContent = p ? profileTitle(p) + (isLocal(p) ? ' (yerel)' : '') : 'Model ekle';
-  $('modelBtn').title = p ? `${p.name} · ${p.model}${isLocal(p) ? ' · Yerel AI modu, API anahtarı yok' : ' · API modu'}` : 'Model ekle';
+  $('modelName').textContent = p ? profileTitle(p) + (isLocal(p) ? ' ' + t('model.local') : '') : t('model.add');
+  $('modelBtn').title = p ? `${p.name} · ${p.model}${isLocal(p) ? t('model.titleLocal') : t('model.titleApi')}` : t('model.add');
 }
 
 async function selectProfile(id) {
@@ -240,7 +254,7 @@ function openModelMenu() {
   m.innerHTML = '';
   const item = (p) => {
     const b = el('button', 'menu-item' + (p.id === settings.activeProfileId ? ' active' : ''));
-    b.innerHTML = `<b>${escapeHtml(profileTitle(p) || '(model yok)')}</b><small>${escapeHtml(isLocal(p) ? 'kendi girişinle, API anahtarı yok' : p.name)}</small>`;
+    b.innerHTML = `<b>${escapeHtml(profileTitle(p) || t('model.none'))}</b><small>${escapeHtml(isLocal(p) ? t('model.localSub') : p.name)}</small>`;
     b.onclick = async () => {
       await selectProfile(p.id);
       m.classList.add('hidden');
@@ -251,10 +265,10 @@ function openModelMenu() {
   const api = settings.profiles.filter((p) => !isLocal(p));
   const detected = (lastBridge?.agents || []).filter((a) => a.mode === 'local' && !local.some((p) => p.agent === a.id));
   if (local.length || detected.length) {
-    m.appendChild(el('div', 'menu-group', 'Yerel AI · API\'siz'));
+    m.appendChild(el('div', 'menu-group', escapeHtml(t('menu.local'))));
     local.forEach((p) => m.appendChild(item(p)));
     for (const a of detected) {
-      const b = el('button', 'menu-item ghost', `<b>+ ${escapeHtml(a.name)}</b><small>Bilgisayarında bulundu · tek tıkla ekle</small>`);
+      const b = el('button', 'menu-item ghost', `<b>+ ${escapeHtml(a.name)}</b><small>${escapeHtml(t('menu.foundSub'))}</small>`);
       b.onclick = async () => {
         await addDetected(a);
         m.classList.add('hidden');
@@ -263,11 +277,11 @@ function openModelMenu() {
     }
   }
   if (api.length) {
-    m.appendChild(el('div', 'menu-group', 'API modelleri'));
+    m.appendChild(el('div', 'menu-group', escapeHtml(t('menu.api'))));
     api.forEach((p) => m.appendChild(item(p)));
   }
   m.appendChild(el('div', 'menu-sep'));
-  const add = el('button', 'menu-item', '<b>+ Model / AI ekle</b><small>API anahtarıyla ya da bilgisayarındaki AI ile</small>');
+  const add = el('button', 'menu-item', `<b>${escapeHtml(t('menu.addTitle'))}</b><small>${escapeHtml(t('menu.addSub'))}</small>`);
   add.onclick = () => {
     m.classList.add('hidden');
     openSettings();
@@ -284,20 +298,20 @@ function scrollBottom(force) {
   if (force || near) c.scrollTop = c.scrollHeight;
 }
 
-const SUGGESTIONS = [
-  ['get_page_text', 'Bu sayfayı özetle', 'Bu sayfayı kısaca özetle; önemli noktaları madde madde yaz.'],
-  ['find', 'Sayfadaki önemli bilgileri tablo yap', 'Bu sayfadaki önemli verileri (fiyat, tarih, isim vb.) bir Markdown tablosuna çıkar.'],
-  ['form_input', 'Formu doldurmama yardım et', 'Bu sayfadaki formu incele, hangi alanların gerektiğini söyle ve bilgilerimle doldurmama yardım et.'],
-  ['navigate', 'Web\'de araştır', 'Yeni bir sekmede şunu araştır ve en iyi 3 kaynağı özetle: '],
+const SUGGESTIONS = () => [
+  ['get_page_text', t('sug.summarize'), t('sug.summarizeP')],
+  ['find', t('sug.table'), t('sug.tableP')],
+  ['form_input', t('sug.form'), t('sug.formP')],
+  ['navigate', t('sug.research'), t('sug.researchP')],
 ];
 
 function renderEmpty() {
   const box = el('div', 'empty');
-  box.innerHTML = `<div class="logo"><span></span></div><h1>Ne yapmamı istersin?</h1><p>Sayfaları okuyabilir, tıklayabilir, form doldurabilir ve sekmeler arasında çalışabilirim — hangi modeli seçersen onunla.</p>`;
+  box.innerHTML = `<div class="logo"><span></span></div><h1>${escapeHtml(t('empty.title'))}</h1><p>${escapeHtml(t('empty.body'))}</p>`;
   if (!settings.profiles.length) {
     const found = (lastBridge?.agents || []).filter((a) => a.mode === 'local');
     if (found.length) {
-      box.appendChild(el('p', '', '<b>Bilgisayarında bulunan AI\'lar (API anahtarı gerekmez):</b>'));
+      box.appendChild(el('p', '', `<b>${escapeHtml(t('empty.found'))}</b>`));
       const g = el('div', 'onboard');
       for (const a of found) {
         const b = el('button', '', escapeHtml(a.name));
@@ -309,7 +323,7 @@ function renderEmpty() {
       }
       box.appendChild(g);
     }
-    const p = el('p', '', `<b>${found.length ? 'ya da bir API sağlayıcısı ekle' : 'Başlamak için bir model sağlayıcısı ekle'}:</b>`);
+    const p = el('p', '', `<b>${escapeHtml(found.length ? t('empty.orApi') : t('empty.startApi'))}:</b>`);
     box.appendChild(p);
     const grid = el('div', 'onboard');
     for (const key of ['anthropic', 'openai', 'gemini', 'openrouter', 'ollama', 'custom']) {
@@ -320,7 +334,7 @@ function renderEmpty() {
     box.appendChild(grid);
   } else {
     const list = el('div', 'suggestions');
-    for (const [ico, title, prompt] of SUGGESTIONS) {
+    for (const [ico, title, prompt] of SUGGESTIONS()) {
       const b = el('button', 'suggestion', `<span class="ico">${svg(ICONS[ico])}</span><span>${escapeHtml(title)}</span>`);
       b.onclick = () => {
         $('input').value = prompt;
@@ -381,11 +395,11 @@ function fillToolBody(card, result) {
   const body = card.querySelector('.tool-body');
   body.innerHTML = '';
   if (call.input && Object.keys(call.input).length) {
-    body.appendChild(el('div', 'cap', 'Girdi'));
+    body.appendChild(el('div', 'cap', t('tool.input')));
     body.appendChild(el('pre', '', escapeHtml(JSON.stringify(call.input, null, 2))));
   }
   if (result) {
-    body.appendChild(el('div', 'cap', result.isError ? 'Hata' : 'Sonuç'));
+    body.appendChild(el('div', 'cap', result.isError ? t('tool.error') : t('tool.result')));
     const out = el('div', 'tool-out');
     for (const c of result.content || []) {
       if (c.type === 'image') out.appendChild(imgEl(c));
@@ -413,7 +427,7 @@ function renderAssistant(m, resultsById, container) {
     if (c.type === 'thinking' && c.text) {
       tools = null;
       const d = el('details', 'thinking');
-      d.innerHTML = `<summary>Düşünce</summary><div class="md">${escapeHtml(c.text)}</div>`;
+      d.innerHTML = `<summary>${escapeHtml(t('chat.thought'))}</summary><div class="md">${escapeHtml(c.text)}</div>`;
       turn.appendChild(d);
     } else if (c.type === 'text' && c.text) {
       tools = null;
@@ -452,7 +466,7 @@ function renderConversation() {
 function notice(text, kind = '', retry = false) {
   const n = el('div', 'notice ' + kind, escapeHtml(text));
   if (retry) {
-    const b = el('button', 'btn sm', 'Tekrar dene');
+    const b = el('button', 'btn sm', escapeHtml(t('chat.retry')));
     b.onclick = () => {
       n.remove();
       startRun();
@@ -476,7 +490,7 @@ function autoGrow() {
 function setRunning(on) {
   const b = $('sendBtn');
   b.classList.toggle('stop', on);
-  b.title = on ? 'Durdur (Esc)' : 'Gönder';
+  b.title = on ? t('btn.stop') : t('btn.send');
 }
 
 function renderAttachments() {
@@ -502,7 +516,7 @@ async function takeShot() {
   }
   const r = await chrome.runtime.sendMessage({ type: 'tool', name: 'screenshot', input: {}, ctx: { windowId } });
   const im = (r.content || []).find((c) => c.type === 'image');
-  if (!im) return notice((r.content?.[0]?.text) || 'Ekran görüntüsü alınamadı.', 'err');
+  if (!im) return notice((r.content?.[0]?.text) || t('chat.shotFailed'), 'err');
   pendingShot = { type: 'image', mediaType: im.mediaType, data: im.data };
   renderAttachments();
 }
@@ -523,7 +537,7 @@ async function send() {
   let tabInfo = '';
   try {
     const [tab] = await chrome.tabs.query({ active: true, windowId });
-    if (tab) tabInfo = `[Context: active tab id ${tab.id} · "${tab.title || ''}" · ${tab.url || ''} · ${new Date().toLocaleString('tr-TR')}]`;
+    if (tab) tabInfo = `[Context: active tab id ${tab.id} · "${tab.title || ''}" · ${tab.url || ''} · ${new Date().toLocaleString(locale())}]`;
   } catch {}
   const content = [];
   if (tabInfo) content.push({ type: 'text', text: tabInfo, meta: true });
@@ -531,7 +545,7 @@ async function send() {
   if (textVal) content.push({ type: 'text', text: textVal });
   if (!conv.messages.length) {
     $('messages').innerHTML = '';
-    conv.title = short(textVal || 'Ekran görüntüsü', 60);
+    conv.title = short(textVal || t('chat.shotTitle'), 60);
   }
   const m = { role: 'user', content };
   conv.messages.push(m);
@@ -607,7 +621,7 @@ async function startRun() {
           typing.remove();
           if (!thinkEl) {
             thinkEl = el('details', 'thinking');
-            thinkEl.innerHTML = '<summary>Düşünüyor…</summary><div class="md"></div>';
+            thinkEl.innerHTML = `<summary>${escapeHtml(t('chat.thinking'))}</summary><div class="md"></div>`;
             turn.appendChild(thinkEl);
           }
           thinkBuf += ev.delta;
@@ -643,7 +657,7 @@ async function startRun() {
           typing.remove();
           renderAssistant(ev.message, new Map(), turn);
           if (ev.usage && (ev.usage.input || ev.usage.output)) {
-            const u = el('div', 'usage', `${(ev.usage.input || 0).toLocaleString('tr-TR')} girdi · ${(ev.usage.output || 0).toLocaleString('tr-TR')} çıktı token`);
+            const u = el('div', 'usage', escapeHtml(t('chat.usage', { input: (ev.usage.input || 0).toLocaleString(locale()), output: (ev.usage.output || 0).toLocaleString(locale()) })));
             turn.appendChild(u);
           }
           scrollBottom();
@@ -690,7 +704,7 @@ async function startRun() {
     typing.remove();
     textEl?.classList.remove('cursor');
     repairConversation();
-    if (e?.name === 'AbortError') notice('Durduruldu.');
+    if (e?.name === 'AbortError') notice(t('chat.stopped'));
     else notice(e?.message || String(e), 'err', true);
   } finally {
     if (textEl) textEl.classList.remove('cursor');
@@ -708,21 +722,21 @@ function approvalCard(turn, call, preview) {
         const card = el('div', 'approval');
         const target = preview?.target?.name ? ` “${short(preview.target.name, 60)}”` : sub ? ` ${sub}` : '';
         let extra = '';
-        if (call.name === 'type') extra = `<div class="where">Metin: “${escapeHtml(short(call.input.text, 140))}”</div>`;
+        if (call.name === 'type') extra = `<div class="where">${escapeHtml(t('appr.text', { text: short(call.input.text, 140) }))}</div>`;
         if (call.name === 'javascript') extra = `<pre class="where">${escapeHtml(short(call.input.code, 400))}</pre>`;
-        card.innerHTML = `<div class="what">Omni şunu yapmak istiyor: ${escapeHtml(verb)}${escapeHtml(target)}</div>${extra}<div class="where">${escapeHtml(preview?.host || preview?.url || '')}</div>`;
+        card.innerHTML = `<div class="what">${escapeHtml(t('appr.wants', { verb, target }))}</div>${extra}<div class="where">${escapeHtml(preview?.host || preview?.url || '')}</div>`;
         const btns = el('div', 'btns');
         const mk = (label, cls, val) => {
           const b = el('button', 'btn sm ' + cls, label);
           b.onclick = () => {
             card.classList.add('done');
-            btns.innerHTML = `<span class="muted small">${val === 'deny' ? 'Reddedildi' : 'İzin verildi'}</span>`;
+            btns.innerHTML = `<span class="muted small">${escapeHtml(val === 'deny' ? t('appr.denied') : t('appr.allowed'))}</span>`;
             pendingApproval = null;
             resolve(val);
           };
           return b;
         };
-        btns.append(mk('İzin ver', 'primary', 'allow'), mk('Bu sohbette hep izin ver', '', 'always'), mk('Reddet', 'danger', 'deny'));
+        btns.append(mk(escapeHtml(t('appr.allow')), 'primary', 'allow'), mk(escapeHtml(t('appr.always')), '', 'always'), mk(escapeHtml(t('appr.deny')), 'danger', 'deny'));
         card.appendChild(btns);
         const toolCardEl = turn?.__cards?.get(call.id);
         if (toolCardEl) toolCardEl.after(card);
@@ -761,7 +775,7 @@ async function startLocalRun(profile) {
   if (!(conv.alwaysAllowed instanceof Set)) conv.alwaysAllowed = new Set(conv.alwaysAllowed || []);
 
   const lastUser = conv.messages[conv.messages.length - 1];
-  if (lastUser?.content?.some((c) => c.type === 'image')) notice('Yerel AI modunda ekli görsel modele gönderilmez; ajan gerekirse screenshot aracını kendisi kullanır.');
+  if (lastUser?.content?.some((c) => c.type === 'image')) notice(t('chat.localNoImage'));
 
   const same = !!conv.local && conv.local.agent === profile.agent && conv.local.model === profile.model && !!conv.local.sessionId;
   const history = transcriptForContext();
@@ -856,7 +870,7 @@ async function startLocalRun(profile) {
       setTimeout(() => {
         if (portHandlers.has(onMsg)) {
           portHandlers.delete(onMsg);
-          resolve({ kind: 'done', error: 'Durduruldu.' });
+          resolve({ kind: 'done', error: t('chat.stopped'), stopped: true });
         }
       }, 4000);
     });
@@ -896,9 +910,10 @@ async function startLocalRun(profile) {
   }
   renderAssistant(msg, resultsById, turn);
   if (done.usage && (done.usage.input || done.usage.output)) {
-    turn.appendChild(el('div', 'usage', `${escapeHtml(profile.name)} · ${(done.usage.input || 0).toLocaleString('tr-TR')} girdi · ${(done.usage.output || 0).toLocaleString('tr-TR')} çıktı token · aboneliğinden`));
+    turn.appendChild(el('div', 'usage', escapeHtml(t('chat.usageLocal', { name: profile.name, input: (done.usage.input || 0).toLocaleString(locale()), output: (done.usage.output || 0).toLocaleString(locale()) }))));
   }
-  if (done.error) notice(done.error, done.error === 'Durduruldu.' ? '' : 'err', done.error !== 'Durduruldu.');
+  const stopped = done.stopped || controller.signal.aborted;
+  if (done.error) notice(stopped ? t('chat.stopped') : done.error, stopped ? '' : 'err', !stopped);
   running = null;
   pendingApproval = null;
   setRunning(false);
@@ -926,14 +941,14 @@ async function renderHistory(q) {
   list.innerHTML = '';
   const items = (await listConversations()).filter((c) => !q || (c.title || '').toLowerCase().includes(q.toLowerCase()));
   if (!items.length) {
-    list.appendChild(el('div', 'muted center small', '<br>Henüz sohbet yok.'));
+    list.appendChild(el('div', 'muted center small', '<br>' + escapeHtml(t('hist.empty'))));
     return;
   }
   const now = new Date();
   const dayStart = new Date(now.getFullYear(), now.getMonth(), now.getDate()).getTime();
   let group = '';
   for (const c of items) {
-    const g = c.updatedAt >= dayStart ? 'Bugün' : c.updatedAt >= dayStart - 86400000 ? 'Dün' : c.updatedAt >= dayStart - 7 * 86400000 ? 'Bu hafta' : 'Daha eski';
+    const g = c.updatedAt >= dayStart ? t('hist.today') : c.updatedAt >= dayStart - 86400000 ? t('hist.yesterday') : c.updatedAt >= dayStart - 7 * 86400000 ? t('hist.week') : t('hist.older');
     if (g !== group) {
       group = g;
       list.appendChild(el('div', 'h-group', g));
@@ -941,9 +956,9 @@ async function renderHistory(q) {
     const row = el('div', 'h-item' + (c.id === conv.id ? ' active' : ''));
     const d = new Date(c.updatedAt);
     const prof = settings.profiles.find((x) => x.id === c.profileId);
-    row.innerHTML = `<span class="t">${escapeHtml(c.title || 'Yeni sohbet')}</span>${prof ? `<span class="m">${escapeHtml(short(profileTitle(prof), 18))}</span>` : ''}<span class="d">${d.toLocaleTimeString('tr-TR', { hour: '2-digit', minute: '2-digit' })}</span>`;
+    row.innerHTML = `<span class="t">${escapeHtml(c.title || t('hist.untitled'))}</span>${prof ? `<span class="m">${escapeHtml(short(profileTitle(prof), 18))}</span>` : ''}<span class="d">${d.toLocaleTimeString(locale(), { hour: '2-digit', minute: '2-digit' })}</span>`;
     const del = el('button', 'del', '✕');
-    del.title = 'Sil';
+    del.title = t('hist.delete');
     del.onclick = async (e) => {
       e.stopPropagation();
       await deleteConversation(c.id);
@@ -986,6 +1001,7 @@ function openSettings() {
   $('mcpToken').value = settings.mcp.token || '';
   $('mcpLabel').value = settings.mcp.label || '';
   $('setShowCursor').checked = settings.showCursor !== false;
+  $('setLanguage').value = settings.language || 'auto';
   $('setHumanPace').checked = settings.humanPace !== false;
   renderDefaultProfileSelect();
   renderProfiles();
@@ -996,8 +1012,8 @@ function openSettings() {
 function renderDefaultProfileSelect() {
   const sel = $('setDefaultProfile');
   sel.innerHTML =
-    '<option value="">Panelde seçili olan model</option>' +
-    settings.profiles.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(profileTitle(p))}${isLocal(p) ? ' (yerel)' : ` (${escapeHtml(p.name)})`}</option>`).join('');
+    `<option value="">${escapeHtml(t('set.defaultModelPanel'))}</option>` +
+    settings.profiles.map((p) => `<option value="${escapeHtml(p.id)}">${escapeHtml(profileTitle(p))}${isLocal(p) ? ' ' + escapeHtml(t('model.local')) : ` (${escapeHtml(p.name)})`}</option>`).join('');
   sel.value = settings.browserDefaultProfileId || '';
 }
 
@@ -1006,13 +1022,13 @@ function renderBrowserList() {
   if (!box) return;
   box.innerHTML = '';
   if (lastBridge?.state !== 'on') {
-    box.appendChild(el('div', 'muted small', 'Köprü bağlı değil.'));
+    box.appendChild(el('div', 'muted small', escapeHtml(t('set.bridgeDown'))));
     return;
   }
   for (const b of lastBridge.browsers || []) {
     const self = b.id === lastBridge.selfId;
     const row = el('div', 'b-item' + (self ? ' self' : ''));
-    row.innerHTML = `<div class="meta"><b>${escapeHtml(b.label)}${self ? ' · bu tarayıcı' : ''}</b><small>${escapeHtml(b.model || 'model seçilmedi')} · ${escapeHtml(b.id)}</small></div>`;
+    row.innerHTML = `<div class="meta"><b>${escapeHtml(b.label)}${self ? escapeHtml(t('set.thisBrowser')) : ''}</b><small>${escapeHtml(b.model || t('set.noModel'))} · ${escapeHtml(b.id)}</small></div>`;
     box.appendChild(row);
   }
 }
@@ -1022,32 +1038,32 @@ function renderAgentList() {
   if (!box) return;
   box.innerHTML = '';
   if (lastBridge?.state !== 'on') {
-    box.appendChild(el('div', 'muted small', 'Tarama için köprünün çalışıyor olması gerekir (node mcp/server.js broker).'));
+    box.appendChild(el('div', 'muted small', escapeHtml(t('set.scanNeedsBridge'))));
     return;
   }
   const list = lastBridge.agents;
   if (!list) {
-    box.appendChild(el('div', 'muted small', 'Taranıyor…'));
+    box.appendChild(el('div', 'muted small', escapeHtml(t('set.scanning'))));
     return;
   }
-  if (!list.length) box.appendChild(el('div', 'muted small', 'Kurulu bir AI aracı bulunamadı.'));
+  if (!list.length) box.appendChild(el('div', 'muted small', escapeHtml(t('set.noneFound'))));
   for (const a of list) {
     const row = el('div', 'a-item');
-    const tag = a.mode === 'local' ? '<span class="mode-tag local">Yerel AI</span>' : a.mode === 'api-local' ? '<span class="mode-tag api">Yerel model</span>' : '<span class="mode-tag">MCP</span>';
-    row.innerHTML = `<div class="meta"><b>${escapeHtml(a.name)}</b><small>${escapeHtml([a.version, a.note].filter(Boolean).join(' · '))}</small></div>${tag}`;
+    const tag = a.mode === 'local' ? `<span class="mode-tag local">${escapeHtml(t('set.tagLocal'))}</span>` : a.mode === 'api-local' ? `<span class="mode-tag api">${escapeHtml(t('set.tagLocalModel'))}</span>` : '<span class="mode-tag">MCP</span>';
+    row.innerHTML = `<div class="meta"><b>${escapeHtml(a.name)}</b><small>${escapeHtml([a.version, a.noteKey ? t(a.noteKey, { id: a.id }) : a.note].filter(Boolean).join(' · '))}</small></div>${tag}`;
     const btn = el('button', 'btn sm');
     if (a.mode === 'mcp') {
-      btn.textContent = 'MCP ayarı';
-      btn.title = 'Bu uygulamanın MCP ayarına eklenecek JSON\'u kopyalar';
+      btn.textContent = t('set.mcpConfig');
+      btn.title = t('set.mcpConfigTitle');
       btn.onclick = () => {
         const cfg = { mcpServers: { 'omni-browser': { command: 'node', args: [mcpServerPath()] } } };
         navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
-        btn.textContent = 'Kopyalandı ✓';
-        setTimeout(() => (btn.textContent = 'MCP ayarı'), 1500);
+        btn.textContent = t('set.copied');
+        setTimeout(() => (btn.textContent = t('set.mcpConfig')), 1500);
       };
     } else {
       const has = a.mode === 'local' && settings.profiles.some((p) => p.kind === 'local' && p.agent === a.id);
-      btn.textContent = has ? 'Eklendi' : 'Ekle';
+      btn.textContent = has ? t('set.added') : t('set.add');
       btn.disabled = has;
       btn.onclick = async () => {
         await addDetected(a);
@@ -1067,12 +1083,12 @@ const mcpServerPath = () => lastBridge?.serverPath || '/path/to/omni-agent/mcp/s
 function renderProfiles() {
   const list = $('profileList');
   list.innerHTML = '';
-  if (!settings.profiles.length) list.appendChild(el('p', 'muted', 'Henüz sağlayıcı yok. Yukarıdan seçip “Ekle”ye bas.'));
+  if (!settings.profiles.length) list.appendChild(el('p', 'muted', escapeHtml(t('set.noProviders'))));
   for (const p of settings.profiles) {
     const row = el('div', 'p-item' + (p.id === settings.activeProfileId ? ' active' : ''));
     row.innerHTML = isLocal(p)
-      ? `<div class="meta"><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.model || 'default')} · bilgisayarındaki AI, API anahtarı yok</small></div><span class="mode-tag local">Yerel AI</span>`
-      : `<div class="meta"><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.model || 'model seçilmedi')} · ${escapeHtml(host(p.baseUrl || ''))}</small></div><span class="badge">${escapeHtml(kindOf(p))}</span>`;
+      ? `<div class="meta"><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.model || 'default')} · ${escapeHtml(t('set.localRow'))}</small></div><span class="mode-tag local">${escapeHtml(t('set.tagLocal'))}</span>`
+      : `<div class="meta"><b>${escapeHtml(p.name)}</b><small>${escapeHtml(p.model || t('set.noModel'))} · ${escapeHtml(host(p.baseUrl || ''))}</small></div><span class="badge">${escapeHtml(kindOf(p))}</span>`;
     row.onclick = () => openProfileEditor(p);
     list.appendChild(row);
   }
@@ -1099,14 +1115,14 @@ async function saveGeneral() {
 function openProfileEditor(p, isNew = false) {
   editingProfile = { ...p, __new: isNew || !settings.profiles.some((x) => x.id === p.id) };
   $('profilePanel').classList.remove('hidden');
-  $('profileTitle').textContent = editingProfile.__new ? 'Yeni sağlayıcı' : p.name;
+  $('profileTitle').textContent = editingProfile.__new ? t('pf.newProvider') : p.name;
   $('pfName').value = p.name;
   $('pfPreset').value = p.preset;
   $('pfBaseUrl').value = p.baseUrl || '';
   $('pfKey').value = p.apiKey || '';
   $('pfKey').placeholder = PRESETS[p.preset]?.keyHint || '';
   $('pfKey').type = 'password';
-  $('pfKeyToggle').textContent = 'Göster';
+  $('pfKeyToggle').textContent = t('pf.show');
   $('pfModel').value = p.model || '';
   $('pfMaxTokens').value = p.maxTokens || '';
   $('pfEffort').value = p.effort || '';
@@ -1121,7 +1137,7 @@ function openProfileEditor(p, isNew = false) {
   $('pfFetchModels').classList.toggle('hidden', local);
   $('pfLocalInfo').classList.toggle('hidden', !local);
   if (local) {
-    $('pfLocalInfo').innerHTML = `<b>Yerel AI modu.</b> ${escapeHtml(p.name)} bu bilgisayarda kendi girişinle çalışır, API anahtarı gerekmez. Yalnızca tarayıcı araçlarını kullanır; dosya veya komut çalıştıramaz. Model: <code>default</code> ya da ${escapeHtml((p.models || []).filter((m) => m !== 'default').join(', '))}.`;
+    $('pfLocalInfo').innerHTML = t('pf.localInfo', { name: escapeHtml(p.name), models: escapeHtml((p.models || []).filter((m) => m !== 'default').join(', ')) });
     $('pfModelList').innerHTML = (p.models || ['default']).map((m) => `<option value="${escapeHtml(m)}"></option>`).join('');
     return;
   }
@@ -1133,7 +1149,7 @@ function readProfileForm() {
   const preset = $('pfPreset').value;
   return {
     ...editingProfile,
-    name: $('pfName').value.trim() || PRESETS[preset]?.label || 'Sağlayıcı',
+    name: $('pfName').value.trim() || presetLabel(preset) || t('pf.providerFallback'),
     preset,
     kind: PRESETS[preset]?.kind || 'openai',
     baseUrl: $('pfBaseUrl').value.trim(),
@@ -1155,12 +1171,12 @@ async function fetchModels(silent) {
     const models = await listModels(p);
     $('pfModelList').innerHTML = models.map((m) => `<option value="${escapeHtml(m)}"></option>`).join('');
     if (!$('pfModel').value && models.length) $('pfModel').value = models[0];
-    if (!silent) showTest(`${models.length} model bulundu. Model alanına tıklayıp listeden seç.`, 'ok');
+    if (!silent) showTest(t('pf.found', { n: models.length }), 'ok');
   } catch (e) {
     if (!silent) showTest(e.message, 'err');
   } finally {
     btn.disabled = false;
-    btn.textContent = 'Listele';
+    btn.textContent = t('pf.list');
   }
 }
 
@@ -1172,10 +1188,10 @@ function showTest(msg, kind) {
 
 async function testProfile() {
   const p = readProfileForm();
-  if (!p.model) return showTest('Önce bir model seç.', 'err');
+  if (!p.model) return showTest(t('pf.pickModel'), 'err');
   const btn = $('pfTest');
   btn.disabled = true;
-  showTest('Test ediliyor…', '');
+  showTest(t('pf.testing'), '');
   const t0 = performance.now();
   let out = '';
   try {
@@ -1191,9 +1207,9 @@ async function testProfile() {
     });
     clearTimeout(timer);
     const txt = res.content.filter((c) => c.type === 'text').map((c) => c.text).join('') || out;
-    showTest(`Bağlantı çalışıyor (${Math.round(performance.now() - t0)} ms): “${short(txt, 80)}”`, 'ok');
+    showTest(t('pf.works', { ms: Math.round(performance.now() - t0), text: short(txt, 80) }), 'ok');
   } catch (e) {
-    showTest(e.name === 'AbortError' ? 'Zaman aşımı.' : e.message, 'err');
+    showTest(e.name === 'AbortError' ? t('pf.timeout') : e.message, 'err');
   } finally {
     btn.disabled = false;
   }
@@ -1201,7 +1217,7 @@ async function testProfile() {
 
 async function saveProfile() {
   const p = readProfileForm();
-  if (!p.baseUrl && !isLocal(p)) return showTest('Base URL gerekli.', 'err');
+  if (!p.baseUrl && !isLocal(p)) return showTest(t('pf.needUrl'), 'err');
   delete p.__new;
   const i = settings.profiles.findIndex((x) => x.id === p.id);
   if (i >= 0) settings.profiles[i] = p;
@@ -1215,7 +1231,7 @@ async function saveProfile() {
 }
 
 async function deleteProfile() {
-  if (!confirm(`“${editingProfile.name}” silinsin mi?`)) return;
+  if (!confirm(t('pf.deleteConfirm', { name: editingProfile.name }))) return;
   settings.profiles = settings.profiles.filter((x) => x.id !== editingProfile.id);
   if (settings.activeProfileId === editingProfile.id) settings.activeProfileId = settings.profiles[0]?.id || null;
   await saveSettings(settings);
@@ -1224,14 +1240,41 @@ async function deleteProfile() {
   renderModelButton();
 }
 
+// Preset labels that contain words are translated; brand names stay as they are.
+const PRESET_KEYS = { openrouter: 'preset.openrouter', ollama: 'preset.ollama', lmstudio: 'preset.lmstudio', custom: 'preset.custom', 'custom-anthropic': 'preset.customAnthropic' };
+const presetLabel = (k) => (PRESET_KEYS[k] ? t(PRESET_KEYS[k]) : PRESETS[k]?.label || k);
+
+function renderPresetOptions() {
+  const opts = Object.keys(PRESETS)
+    .map((k) => `<option value="${k}">${escapeHtml(presetLabel(k))}</option>`)
+    .join('');
+  const a = $('addPreset').value;
+  const b = $('pfPreset').value;
+  $('addPreset').innerHTML = opts;
+  $('pfPreset').innerHTML = opts;
+  if (a) $('addPreset').value = a;
+  if (b) $('pfPreset').value = b;
+}
+
+// Re-render every visible string after a language change.
+function relocalize() {
+  setLang(settings.language);
+  applyI18n();
+  renderPresetOptions();
+  renderModelButton();
+  setRunning(!!running);
+  if (!conv.messages.length) renderConversation();
+  if (!$('settingsPanel').classList.contains('hidden')) {
+    renderDefaultProfileSelect();
+    renderProfiles();
+  }
+  applyBridge(lastBridge);
+}
+
 // ------------------------------------------------------------------ bindings
 
 function bindUI() {
-  const presetOpts = Object.entries(PRESETS)
-    .map(([k, v]) => `<option value="${k}">${escapeHtml(v.label)}</option>`)
-    .join('');
-  $('addPreset').innerHTML = presetOpts;
-  $('pfPreset').innerHTML = presetOpts;
+  renderPresetOptions();
 
   $('input').addEventListener('input', autoGrow);
   $('input').addEventListener('keydown', (e) => {
@@ -1276,6 +1319,11 @@ function bindUI() {
     renderAgentList();
     detectAgents(true);
   };
+  $('setLanguage').addEventListener('change', async () => {
+    settings.language = $('setLanguage').value;
+    await saveSettings(settings);
+    relocalize();
+  });
   for (const id of ['setMode', 'setMaxSteps', 'setInstructions', 'mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setDefaultProfile', 'setShowCursor', 'setHumanPace']) {
     $(id).addEventListener('change', saveGeneral);
   }
@@ -1284,21 +1332,21 @@ function bindUI() {
     const pr = PRESETS[$('pfPreset').value];
     $('pfBaseUrl').value = pr.baseUrl;
     $('pfKey').placeholder = pr.keyHint || '';
-    if (!$('pfName').value || Object.values(PRESETS).some((x) => x.label === $('pfName').value)) $('pfName').value = pr.label;
+    if (!$('pfName').value || Object.keys(PRESETS).some((k) => presetLabel(k) === $('pfName').value || PRESETS[k].label === $('pfName').value)) $('pfName').value = presetLabel($('pfPreset').value);
     $('pfModel').value = pr.model || '';
     $('pfModelList').innerHTML = '';
   };
   $('pfKeyToggle').onclick = () => {
     const k = $('pfKey');
     k.type = k.type === 'password' ? 'text' : 'password';
-    $('pfKeyToggle').textContent = k.type === 'password' ? 'Göster' : 'Gizle';
+    $('pfKeyToggle').textContent = k.type === 'password' ? t('pf.show') : t('pf.hide');
   };
   $('pfFetchModels').onclick = () => fetchModels(false);
   $('pfTest').onclick = testProfile;
   $('pfSave').onclick = saveProfile;
   $('pfDelete').onclick = deleteProfile;
   $('clearHistoryBtn').onclick = async () => {
-    if (!confirm('Tüm sohbet geçmişi kalıcı olarak silinsin mi? Bu geri alınamaz.')) return;
+    if (!confirm(t('set.clearConfirm'))) return;
     const items = await listConversations();
     await chrome.storage.local.remove(['convIndex', ...items.map((c) => 'conv:' + c.id)]);
     newChat();

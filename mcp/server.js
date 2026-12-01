@@ -3,6 +3,7 @@
 /*
  * Omni Browser Agent — MCP server + local broker (zero dependencies, Node >= 22).
  *
+ *   npx omni-browser-agent    in a terminal: run the bridge; when launched by an AI tool: MCP server over stdio
  *   node server.js            MCP server over stdio (what Claude Code / Codex / Cursor / Antigravity launch)
  *   node server.js broker     only the broker (HTTP + WebSocket), for HTTP clients or always-on use
  *   node server.js token      print the token (only needed for HTTP clients and remote browsers)
@@ -29,7 +30,7 @@ const { pathToFileURL } = require('url');
 const { upgradeWebSocket } = require('./ws-server');
 const { detectAgents, runLocalAgent, loginCommand } = require('./local-agents');
 
-const VERSION = '1.1.0';
+const VERSION = '1.2.0';
 const PORT = Number(process.env.OMNI_PORT || 17333);
 const HOST = process.env.OMNI_HOST || '127.0.0.1';
 const CONFIG_DIR = path.join(os.homedir(), '.omni-browser-agent');
@@ -610,17 +611,17 @@ if (cmd === 'token') {
   const agent = process.argv[3] || 'claude-code';
   const lc = loginCommand(agent);
   if (!lc) {
-    console.log(`"${agent}" bulunamadı. Seçenekler: claude-code, codex, gemini`);
+    console.log(`"${agent}" not found. Options: claude-code, codex, gemini`);
     process.exit(1);
   }
-  console.log(`${agent} için giriş başlatılıyor…`);
+  console.log(`Starting sign-in for ${agent}…`);
   const child = require('child_process').spawn(lc.bin, lc.args, { stdio: 'inherit', env: lc.env });
   child.on('close', (code) => process.exit(code || 0));
 } else if (cmd === 'trust') {
   // Trust an extension id (e.g. the Chrome Web Store install) for token-free pairing.
   const id = process.argv[3] || '';
   if (!/^[a-p]{32}$/.test(id)) {
-    console.log('Kullanım: node server.js trust <eklenti-kimliği>  (32 harf, a-p; panelde Ayarlar > MCP köprüsü altında yazar)');
+    console.log('Usage: omni-browser-agent trust <extension-id>  (32 letters a-p; shown at the bottom of the panel settings)');
     process.exit(1);
   }
   let c = {};
@@ -629,7 +630,7 @@ if (cmd === 'token') {
   } catch {}
   c.trustedExtensionIds = [...new Set([...(c.trustedExtensionIds || []), id])];
   fs.writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
-  console.log(`Güvenilir eklenti eklendi: ${id}`);
+  console.log(`Trusted extension added: ${id}`);
   process.exit(0);
 } else if (cmd === 'reload') {
   fetch(`http://127.0.0.1:${PORT}/reload-extension`, { method: 'POST', headers: { authorization: 'Bearer ' + TOKEN } })
@@ -644,6 +645,17 @@ if (cmd === 'token') {
   });
 } else if (cmd === '--help' || cmd === '-h') {
   process.stdout.write('Usage: node server.js [token|broker|agents|login <agent>|trust <id>|reload]\n');
+} else if (!cmd && process.stdin.isTTY) {
+  // Started by a person in a terminal (e.g. `npx omni-browser-agent`): run the bridge and say so.
+  ensureTransport().then(() => {
+    if (mode !== 'broker') {
+      console.log(`Omni bridge is already running on port ${PORT}.`);
+      process.exit(0);
+    }
+    console.log(`Omni bridge running on http://${HOST}:${PORT}  (Ctrl+C to stop)`);
+    console.log('Open the Omni side panel in Chrome; it connects automatically.');
+    console.log('Commands: agents | login <claude-code|codex|gemini> | trust <extension-id> | token | reload');
+  });
 } else {
   startStdio();
   ensureTransport();

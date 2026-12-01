@@ -7,20 +7,22 @@
 // Each adapter: stream({ profile, system, messages, tools, signal, emit }) -> { content, raw, stopReason, usage }
 // emit(event): {type:'text', delta} | {type:'thinking', delta} | {type:'tool_start', id, name} | {type:'tool_input', id, delta}
 
+import { t } from './i18n.js';
+
 export const PRESETS = {
   anthropic: { label: 'Anthropic (Claude)', kind: 'anthropic', baseUrl: 'https://api.anthropic.com', model: 'claude-opus-5-5', keyHint: 'sk-ant-…' },
   openai: { label: 'OpenAI', kind: 'openai', baseUrl: 'https://api.openai.com/v1', model: '', keyHint: 'sk-…' },
   gemini: { label: 'Google Gemini', kind: 'gemini', baseUrl: 'https://generativelanguage.googleapis.com/v1beta', model: '', keyHint: 'AIza…' },
-  openrouter: { label: 'OpenRouter (yüzlerce model)', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: '', keyHint: 'sk-or-…' },
+  openrouter: { label: 'OpenRouter', kind: 'openai', baseUrl: 'https://openrouter.ai/api/v1', model: '', keyHint: 'sk-or-…' },
   groq: { label: 'Groq', kind: 'openai', baseUrl: 'https://api.groq.com/openai/v1', model: '', keyHint: 'gsk_…' },
   deepseek: { label: 'DeepSeek', kind: 'openai', baseUrl: 'https://api.deepseek.com/v1', model: '', keyHint: 'sk-…' },
   mistral: { label: 'Mistral', kind: 'openai', baseUrl: 'https://api.mistral.ai/v1', model: '', keyHint: '' },
   xai: { label: 'xAI (Grok)', kind: 'openai', baseUrl: 'https://api.x.ai/v1', model: '', keyHint: 'xai-…' },
   together: { label: 'Together AI', kind: 'openai', baseUrl: 'https://api.together.xyz/v1', model: '', keyHint: '' },
-  ollama: { label: 'Ollama (yerel)', kind: 'openai', baseUrl: 'http://localhost:11434/v1', model: '', keyHint: 'gerekmez', noKey: true },
-  lmstudio: { label: 'LM Studio (yerel)', kind: 'openai', baseUrl: 'http://localhost:1234/v1', model: '', keyHint: 'gerekmez', noKey: true },
-  custom: { label: 'Özel (OpenAI uyumlu)', kind: 'openai', baseUrl: '', model: '', keyHint: '' },
-  'custom-anthropic': { label: 'Özel (Anthropic uyumlu)', kind: 'anthropic', baseUrl: '', model: '', keyHint: '' },
+  ollama: { label: 'Ollama', kind: 'openai', baseUrl: 'http://localhost:11434/v1', model: '', keyHint: '—', noKey: true },
+  lmstudio: { label: 'LM Studio', kind: 'openai', baseUrl: 'http://localhost:1234/v1', model: '', keyHint: '—', noKey: true },
+  custom: { label: 'Custom (OpenAI-compatible)', kind: 'openai', baseUrl: '', model: '', keyHint: '' },
+  'custom-anthropic': { label: 'Custom (Anthropic-compatible)', kind: 'anthropic', baseUrl: '', model: '', keyHint: '' },
 };
 
 const trimSlash = (u) => String(u || '').replace(/\/+$/, '');
@@ -38,11 +40,11 @@ async function httpError(res) {
   } catch {}
   const hint =
     res.status === 401 || res.status === 403
-      ? ' — API anahtarını kontrol et.' + (res.status === 403 && /localhost|127\.0\.0\.1/.test(res.url) ? ' Ollama için OLLAMA_ORIGINS="chrome-extension://*" ayarla.' : '')
+      ? t('prov.checkKey') + (res.status === 403 && /localhost|127\.0\.0\.1/.test(res.url) ? t('prov.ollama') : '')
       : res.status === 404
-        ? ' — model adı veya Base URL hatalı olabilir.'
+        ? t('prov.badModel')
         : res.status === 429
-          ? ' — hız/kota limiti.'
+          ? t('prov.rate')
           : '';
   const err = new Error(`HTTP ${res.status}: ${String(detail).slice(0, 600)}${hint}`);
   err.status = res.status;
@@ -276,7 +278,7 @@ async function anthropicStream({ profile, system, messages, tools, signal, emit 
     return rest;
   });
   if (stopReason === 'refusal') {
-    content.push({ type: 'text', text: `\n\n_Model bu isteği reddetti${stopDetails?.category ? ` (${stopDetails.category})` : ''}._` });
+    content.push({ type: 'text', text: `\n\n_${t('prov.refused')}${stopDetails?.category ? ` (${stopDetails.category})` : ''}._` });
   }
   return { content, raw: { kind: 'anthropic', data: cleanRaw }, stopReason, usage };
 }
@@ -337,7 +339,7 @@ function openaiMessages(system, messages, profile) {
 
 async function openaiStream({ profile, system, messages, tools, signal, emit }) {
   const base = trimSlash(profile.baseUrl);
-  if (!base) throw new Error('Base URL boş. Ayarlardan doldur.');
+  if (!base) throw new Error(t('prov.noBase'));
   const body = {
     model: profile.model,
     messages: openaiMessages(system, messages, profile),
@@ -561,7 +563,7 @@ async function geminiStream({ profile, system, messages, tools, signal, emit }) 
   if (thinking) final.push({ type: 'thinking', text: thinking });
   if (textOut) final.push({ type: 'text', text: textOut });
   final.push(...content);
-  if (!final.length && stopReason && stopReason !== 'STOP') final.push({ type: 'text', text: `_Yanıt boş döndü (${stopReason})._` });
+  if (!final.length && stopReason && stopReason !== 'STOP') final.push({ type: 'text', text: `_${t('prov.empty', { reason: stopReason })}_` });
   return { content: final, raw: { kind: 'gemini', data: rawParts }, stopReason, usage };
 }
 

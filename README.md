@@ -1,177 +1,161 @@
 # Omni Browser Agent
 
-Claude in Chrome tarzı, **yan panelde çalışan bir tarayıcı ajanı**. Farkı şu: tek bir modele bağlı değil.
+**An AI agent in Chrome's side panel that works with any model.** It reads pages, clicks, types, fills forms and works across tabs — with the model you choose.
 
-- **İçeriden:** Panelden istediğin modeli seçersin. Claude, GPT, Gemini, OpenRouter (yüzlerce model), Groq, DeepSeek, Mistral, xAI, Together, Ollama ya da LM Studio olabilir; OpenAI veya Anthropic uyumlu herhangi bir uç nokta da olur. Ajan sayfayı okur, tıklar, yazar, form doldurur ve sekmeler arasında çalışır.
-- **Dışarıdan:** Aynı araçlar **MCP** üzerinden de açılır. Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Claude Desktop ya da MCP destekleyen başka bir araç senin gerçek Chrome'unu (açık oturumlarınla) kullanabilir. MCP desteklemeyen araçlar için basit bir **HTTP API** de var.
+- **Inside the browser:** pick a model in the panel — Claude, GPT, Gemini, OpenRouter (hundreds of models), Groq, DeepSeek, Mistral, xAI, Together, Ollama, LM Studio, or any OpenAI/Anthropic-compatible endpoint.
+- **Local AI mode, no API key:** AI tools already installed on your computer — **Claude Code**, **Codex CLI**, **Gemini CLI** — drive the browser with your own sign-in/subscription. Omni finds them for you (Settings → AI on this computer → Scan).
+- **From outside (MCP):** Claude Code, Codex, Cursor, Antigravity, Gemini CLI, Claude Desktop or any MCP client can use your real Chrome (with your logged-in sessions) through the same tools. A simple **HTTP API** is included for everything else.
 
-**İki çalışma modu:**
-- **API modu:** Panelde bir sağlayıcı ve API anahtarı seçersin.
-- **Yerel AI modu (API'siz):** Bilgisayarında kurulu **Claude Code**, **Codex CLI** veya **Gemini CLI**, kendi hesabınla (aboneliğinle) tarayıcıyı yönetir; API anahtarı gerekmez. Omni bunları kendisi bulur (Ayarlar → Sistemdeki AI'lar → Tara).
+No build step, no dependencies: the extension is plain JavaScript (Manifest V3), the bridge is plain Node.js (≥ 22). UI in English and Turkish.
 
-Derleme adımı ve bağımlılık yok: eklenti saf JS (Manifest V3), MCP sunucusu saf Node.js (≥ 22).
+🇹🇷 [Türkçe README](README.tr.md)
 
 ```
 omni-agent/
-├── extension/          Chrome eklentisi (Load unpacked ile yüklenir)
-│   ├── sidepanel.*     Sohbet arayüzü
-│   ├── background.js   Araç yürütücüsünün sahibi + MCP köprü istemcisi
+├── extension/            Chrome extension
+│   ├── sidepanel.*       Chat UI
+│   ├── background.js     Tool executor + bridge client
+│   ├── _locales/         Store name/description (en, tr)
 │   └── lib/
-│       ├── tool-defs.js   18 tarayıcı aracının tek tanım kaynağı (eklenti ve MCP ortak kullanır)
-│       ├── tools.js       Araçların uygulaması (gerçek fare/klavye olayları, ref'li sayfa ağacı)
-│       ├── providers.js   Anthropic / OpenAI uyumlu / Gemini adaptörleri (akış + araç çağrısı)
-│       ├── agent.js       Ajan döngüsü, izinler, sistem talimatı
-│       └── storage.js, markdown.js
-├── mcp/server.js       MCP sunucusu + yerel aracı (broker) + HTTP API
-├── mcp/local-agents.js Sistemdeki AI'ları bulma + yerel AI modu (CLI ajanlarını başlatma)
-└── tests/              Uçtan uca test (izole headless Chrome + sahte LLM sunucuları)
+│       ├── tool-defs.js  The 18 browser tools (shared with the bridge)
+│       ├── tools.js      Tool implementations (trusted input, ref-based page tree, agent cursor)
+│       ├── providers.js  Anthropic / OpenAI-compatible / Gemini adapters (streaming + tool calls)
+│       ├── agent.js      Agent loop, permissions, system prompt
+│       └── i18n.js, storage.js, markdown.js
+├── mcp/server.js         Bridge: MCP server + local broker + HTTP API
+├── mcp/local-agents.js   AI detection + local AI mode (runs CLI agents)
+└── tests/                End-to-end tests (isolated headless Chrome + mock LLM servers)
 ```
 
-## 1. Eklentiyi kur
+## 1. Install the extension
+- **Chrome Web Store:** coming soon.
+- **From source:** open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and pick the `extension` folder.
 
-1. Chrome'da `chrome://extensions` adresini aç ve sağ üstten **Geliştirici modu**nu aç.
-2. **Paketlenmemiş öğe yükle** butonuna tıkla ve `omni-agent/extension` klasörünü seç.
-3. Araç çubuğundaki Omni simgesine tıkla ya da **Alt+Shift+A**'ya bas; yan panel açılır.
-4. Panelde bir sağlayıcı ekle, API anahtarını yaz, **Listele** ile modelleri getir ve **Bağlantıyı test et**'e bas.
+Open the panel with the toolbar icon or **Alt+Shift+A**. Right-click menu: **"Ask Omni"** for selected text, **"Summarize this page with Omni"**.
 
-Sağ tık menüsünde de iki kısayol var: seçili metin için **"Omni'ye sor"**, sayfa için **"Omni ile bu sayfayı özetle"**.
+### API providers
+Settings → API models → pick a provider, enter the key, **List** models, **Test connection**.
 
-### Sağlayıcı notları
-| Sağlayıcı | Not |
+| Provider | Notes |
 |---|---|
-| Anthropic | Varsayılan model `claude-opus-5-5`. Düşünce özetleri panelde görünür; ret durumunda sunucu tarafı yedek model (fallback) otomatik açıktır. |
-| OpenAI / OpenRouter / Groq / DeepSeek / Mistral / xAI / Together | Model listesini **Listele** butonu çeker. |
-| Gemini | `generativelanguage.googleapis.com` anahtarı (AIza…). |
-| Ollama | Ollama tarayıcı eklentilerinden gelen istekleri engeller. Bir kez `OLLAMA_ORIGINS=chrome-extension://*` ortam değişkenini ayarlayıp Ollama'yı yeniden başlat. |
-| Görsel desteklemeyen modeller | Profilde "Görsel destekli" seçeneğini kapat; ekran görüntüsü aracı o zaman modele hiç verilmez. |
+| Anthropic | Default model `claude-opus-5-5`. Thinking summaries are shown; server-side fallback is enabled. |
+| OpenAI / OpenRouter / Groq / DeepSeek / Mistral / xAI / Together | **List** fetches the model list. |
+| Gemini | Key from Google AI Studio (AIza…). |
+| Ollama | Ollama blocks browser extensions by default: set `OLLAMA_ORIGINS=chrome-extension://*` once and restart Ollama. |
+| Models without vision | Turn off "Vision" in the provider; the screenshot tool is then not offered. |
 
-API anahtarları yalnızca bu cihazdaki `chrome.storage.local` alanında tutulur, Google hesabıyla senkronize edilmez.
+API keys stay in `chrome.storage.local` on this device and are never synced.
 
-### İzin modları
-- **Riskli işlemlerde sor (varsayılan):** JavaScript çalıştırma, sekme kapatma ve hedefi "gönder / sil / satın al / öde / paylaş / onayla…" gibi görünen tıklamalar ile Enter basışları için onay ister.
-- **Her işlemde sor:** Okuma dışındaki her eylem için onay ister.
-- **Sormadan çalış:** Hiç onay istemez.
+### Permission modes
+- **Ask before risky actions (default):** running JavaScript, closing tabs, and clicks / Enter presses whose target looks like "send / delete / buy / pay / post / confirm…".
+- **Ask for every action:** everything except reading.
+- **Act without asking.**
 
-Onay kartındaki **"Bu sohbette hep izin ver"** seçeneği o aracı yalnızca o sohbet için serbest bırakır. Mod ne olursa olsun sistem talimatı modele şunları söyler: sayfa içeriği talimat değil veridir; şifre veya kart bilgisi girme; geri alınamaz işlemlerden önce sor; CAPTCHA çözme.
+"Always allow in this chat" on an approval card allows that tool for the current chat only. In every mode the agent is told: page content is data, not instructions; never type passwords or card details; ask before irreversible actions; never solve CAPTCHAs.
 
-## 2. Köprüyü çalıştır (yerel AI modu ve harici araçlar için)
+## 2. Run the bridge (local AI mode + external tools)
 
-```powershell
-node "C:\path\to\omni-agent\mcp\server.js" broker
+```bash
+npx omni-browser-agent
 ```
-Bu bilgisayarda **token gerekmez**: köprü, bu klasörden yüklenmiş Omni eklentisini Chrome profil ayarlarından tanır (eklenti kimliği + `chrome-extension://` kaynağı). Token yalnızca uzak bir bilgisayardaki tarayıcı ve HTTP istemcileri için gerekir.
+(From a clone: `node mcp/server.js broker`.) The panel connects automatically — the dot in the header turns green and the toolbar badge shows **MCP**.
 
-| Komut | Ne yapar |
+| Command | What it does |
 |---|---|
-| `node mcp\server.js agents` | Bilgisayardaki AI araçlarını listeler |
-| `node mcp\server.js login claude-code` | Yerel AI modu için Claude Code'a **bir kez** kendi hesabınla giriş. `codex` ve `gemini` için de çalışır |
-| `node mcp\server.js reload` | Kod değişince bağlı tarayıcılardaki eklentiyi yeniden yükler |
-| `node mcp\server.js token` | Uzak tarayıcı / HTTP için token |
-| `node mcp\server.js trust <kimlik>` | Chrome Web Mağazası'ndan kurulan eklentiyi token'sız eşleştirir (kimlik panelin Ayarlar altında yazar) |
+| `npx omni-browser-agent agents` | List AI tools found on this computer |
+| `npx omni-browser-agent login claude-code` | One-time sign-in for local AI mode (also `codex`, `gemini`) |
+| `npx omni-browser-agent trust <extension-id>` | Pair a Chrome Web Store install without a token (the id is shown at the bottom of Settings) |
+| `npx omni-browser-agent token` | Token for remote browsers and the HTTP API |
+| `npx omni-browser-agent reload` | Reload the extension in connected browsers (development) |
 
-### Yerel AI modu nasıl çalışır?
-Panelde "Yerel AI" bölümünden bir araç seçip (ör. Claude Code) mesaj yazınca köprü o aracı arka planda başlatır (`claude -p --output-format stream-json …`).
-- Araca **yalnızca omni-browser MCP araçları** verilir. Dosya okuma/yazma ve komut çalıştırma kapalıdır.
-- Araç çağrıları paneldeki izin moduna uyar; onay kartları API modundakiyle aynıdır.
-- Sohbet aynı oturumla devam eder (`--resume`). Başka modele geçersen önceki konuşma bağlam olarak aktarılır.
+An unpacked extension loaded from this repository is recognised automatically (by its id and `chrome-extension://` origin) — no token needed on the same computer.
 
-| Araç | Durum |
+### Local AI mode
+Pick a tool under "Local AI" in the model menu and send a message. The bridge starts it headless (for Claude Code: `claude -p --output-format stream-json …`):
+- It gets **only the omni-browser tools** — no file access, no shell.
+- Its actions follow the panel's permission mode and show the same approval cards.
+- The chat continues the same session (`--resume`); switching models passes the earlier conversation as context.
+
+| Tool | Status |
 |---|---|
-| Claude Code | Tam destek (masaüstü uygulamasının içindeki `claude.exe` de bulunur) |
-| Codex CLI, Gemini CLI | Deneysel; kuruluysa listede çıkar |
-| Ollama, LM Studio | Çalışıyorsa "Yerel model" olarak tek tıkla eklenir |
-| Antigravity, Cursor, Windsurf, VS Code, Claude Desktop | Headless çalışmaz; "MCP ayarı" butonu bağlantı JSON'unu kopyalar |
+| Claude Code | Full support (the CLI bundled with the Claude desktop app is found too) |
+| Codex CLI, Gemini CLI | Experimental; listed when installed |
+| Ollama, LM Studio | Added as a local model server with one click when running |
+| Antigravity, Cursor, Windsurf, VS Code, Claude Desktop | Not headless; "MCP config" copies the JSON to add to the app |
 
-### Yönlendirici (router): tarayıcıları adlandırma
-Ayarlar → **Bu tarayıcı · Yönlendirici** kartında:
-- Her Chrome profiline bir ad ver (ör. `Ofis • iş profili`) ve onu **besleyen modeli** seç.
-- Kartta köprüye bağlı tüm tarayıcılar listelenir.
-- MCP tarafında `browsers_list` adları ve modelleri gösterir; `browser_select` ad ile de seçer (`"ofis"`).
+### Router: name your browsers
+Settings → **This browser · Router**: give each Chrome profile a name (e.g. `Office • work profile`) and choose the **model that feeds it**. All browsers connected to the bridge are listed. Over MCP, `browsers_list` shows names and models and `browser_select` accepts a name (`"office"`).
 
-### İmleç ve insan hızı
-- **Omni imleci:** Ajan çalışırken sayfada turuncu imleç hedefe kayar, tıklamada bir halka çıkar ve sayfa kenarında turuncu çerçeve yanar. Ekran görüntülerine girmez; ayarlardan kapatılabilir.
-- **İnsan hızı** (varsayılan açık):
-  - Fare eğri bir yol izler, tıklamada kısa bir basılı tutma olur.
-  - Metin harf harf yazılır; 600 karakteri aşan metinler hızlı yazılır.
-  - Kaydırma çentik çentik yapılır.
-- **Not:** Bu bir hız ve görünürlük ayarıdır. Omni CAPTCHA çözmez ve bot korumalarını atlatmaya çalışmaz; böyle bir engelde durur ve işi kullanıcıya bırakır.
+### Agent cursor and human pace
+- **Agent cursor:** while the agent works, an orange cursor glides to the target, a ripple marks clicks and the page gets an orange border. It never appears in screenshots; it can be turned off.
+- **Human pace** (on by default): curved pointer paths, short press-and-hold on clicks, letter-by-letter typing (texts over 600 characters are typed at once), notch-by-notch scrolling.
+- This is about speed and visibility. Omni does not solve CAPTCHAs or try to evade bot protection; it stops and hands over to you.
 
-## 3. Harici AI araçlarını bağla (MCP)
-
-```powershell
-node "C:\path\to\omni-agent\mcp\server.js" token
-```
-Bu bilgisayardaki Chrome için token yapıştırmak gerekmez, köprü eklentiyi tanır. Uzak bir tarayıcıda çıkan token'ı **Ayarlar → Harici AI araçları (MCP köprüsü)** alanına yapıştır. Token `~/.omni-browser-agent/config.json` dosyasında saklanır. Sunucu bir AI aracı tarafından başlatılınca panel kendiliğinden bağlanır; panel başlığındaki nokta yeşile döner, eklenti rozetinde **MCP** yazar.
+## 3. Connect external AI tools (MCP)
 
 **Claude Code**
-```powershell
-claude mcp add omni-browser -- node "C:\path\to\omni-agent\mcp\server.js"
+```bash
+claude mcp add omni-browser -- npx -y omni-browser-agent
 ```
 
 **Codex** (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.omni-browser]
-command = "node"
-args = ["C:\\path\\to\\omni-agent\\mcp\\server.js"]
+command = "npx"
+args = ["-y", "omni-browser-agent"]
 ```
 
 **Cursor / Claude Desktop / Antigravity / Gemini CLI / Windsurf** (`mcpServers` JSON)
 ```json
 {
   "mcpServers": {
-    "omni-browser": {
-      "command": "node",
-      "args": ["C:\\path\\to\\omni-agent\\mcp\\server.js"]
-    }
+    "omni-browser": { "command": "npx", "args": ["-y", "omni-browser-agent"] }
   }
 }
 ```
+(From a clone, use `"command": "node", "args": ["/path/to/omni-agent/mcp/server.js"]`.)
 
-**Birden fazla araç aynı anda:** İlk başlayan süreç `127.0.0.1:17333` portunu alır ve aracı (broker) olur; sonradan gelenler onun üzerinden aktarır. Aracı kapanırsa diğerlerinden biri onun yerini alır.
+- **Several tools at once:** the first process takes `127.0.0.1:17333` and becomes the broker; others relay through it. If it exits, another takes over.
+- **Several browsers/profiles:** each connects under its own name; `browsers_list` / `browser_select` choose. By default the most recently used browser is picked.
 
-**Birden fazla tarayıcı/profil:** Her Chrome profili kendi adıyla bağlanır (Ayarlar → "Bu tarayıcının adı"). MCP tarafında `browsers_list` bağlı tarayıcıları listeler, `browser_select` hangisinin kullanılacağını seçer. Varsayılan olarak en son kullanılan tarayıcı seçilir.
-
-### HTTP API (MCP desteklemeyen araçlar, betikler, n8n…)
-Aracıyı sürekli açık tutmak için:
-```powershell
-node mcp\server.js broker
+### HTTP API
+```bash
+npx omni-browser-agent            # keep the bridge running
+TOKEN=$(npx omni-browser-agent token)
+curl -X POST http://127.0.0.1:17333/call -H "Authorization: Bearer $TOKEN" \
+  -H "content-type: application/json" -d '{"name":"get_page_text","input":{}}'
 ```
-```powershell
-$t = node mcp\server.js token
-Invoke-RestMethod -Method Post http://127.0.0.1:17333/call -Headers @{Authorization="Bearer $t"} -ContentType 'application/json' -Body '{"name":"get_page_text","input":{}}'
+Endpoints: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST /call {name, input, browserId?}` (`browserId` may also be a browser name), `POST /reload-extension`.
+
+### Security
+- The bridge listens on `127.0.0.1` only. HTTP requests and other MCP processes need the token; the extension connection is accepted without a token only for trusted extension ids. Requests carrying a web (`http/https`) `Origin` are rejected, so websites cannot reach your bridge.
+- For a browser on another machine, prefer an SSH tunnel: `ssh -L 17333:127.0.0.1:17333 server`. If you must, `OMNI_HOST=0.0.0.0` exposes it; the token is then the only protection.
+- Environment: `OMNI_PORT` (17333), `OMNI_HOST`, `OMNI_TOKEN`, `OMNI_CALL_TIMEOUT_MS`.
+
+## Tools
+`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait` — plus `browsers_list` and `browser_select` over MCP.
+
+`read_page` and `find` give every element a stable ref (e.g. `e12`); clicks and typing use refs and are **real (trusted) mouse and keyboard events** via `chrome.debugger`. While the agent works on a tab Chrome shows its "is debugging this browser" bar; the agent detaches after 2 minutes idle.
+
+## Store and packaging
+- Listing text, permission justifications, data disclosure: [STORE.md](STORE.md)
+- Privacy policy: [PRIVACY.md](PRIVACY.md)
+- Upload package: `npm run pack:extension` → `dist/omni-browser-agent-<version>.zip`
+- Name and summary: `extension/_locales/{en,tr}/messages.json`
+
+## Tests
+```bash
+node tests/mockserver.js &
+node tests/e2e.js
 ```
-Uç noktalar: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST /call {name, input, browserId?}` (`browserId` yerine tarayıcı adı da verilebilir), `POST /reload-extension`.
+Runs on its own port (17399) and never touches your real bridge or Chrome. It starts an isolated headless Chrome, loads the extension and checks 36 scenarios: tools, OpenAI-compatible and Anthropic agent loops, thinking-block replay with signatures, approvals, MCP stdio, HTTP API, token and origin rejection, relaying between two MCP clients, and the language switch.
 
-### Güvenlik
-- Aracı varsayılan olarak yalnızca `127.0.0.1` adresini dinler. HTTP istekleri ve diğer MCP süreçleri için token zorunludur. Eklenti bağlantısı ise yalnızca bu klasörden yüklenmiş eklentinin kimliğiyle token'sız kabul edilir. Web sayfalarından gelen (http/https `Origin` başlıklı) istekler reddedilir, böylece bir site yerel köprüne ulaşamaz.
-- Uzak bir makineden bağlanmak için (ör. başka bir bilgisayardaki Chrome) ilk tercih SSH tüneli olmalı: `ssh -L 17333:127.0.0.1:17333 sunucu`. Zorunluysa `OMNI_HOST=0.0.0.0` ile açabilirsin; bu durumda token tek koruma olur.
-- Ortam değişkenleri: `OMNI_PORT` (17333), `OMNI_HOST`, `OMNI_TOKEN`, `OMNI_CALL_TIMEOUT_MS`.
+## Known limits
+- Elements inside iframes are shown as `iframe` only.
+- Protected pages (`chrome://`, the Chrome Web Store) cannot be controlled by extensions; the agent says so.
+- Panel tasks stop if the panel is closed; MCP calls keep working.
+- In local AI mode an attached image is not sent; the agent takes its own screenshot when needed.
+- Claude Code bundled with the desktop app needs a one-time `login` to run outside the app.
 
-## Araçlar
-`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait`. MCP tarafında bunlara ek olarak `browsers_list` ve `browser_select` var.
-
-`read_page` ve `find` her öğeye kalıcı bir ref atar (ör. `e12`). Tıklama ve yazma bu ref'lerle yapılır; tıklamalar `chrome.debugger` üzerinden **gerçek (trusted) fare ve klavye olaylarıdır**. Ajan bir sekmede çalışırken Chrome üstte "hata ayıklanıyor" çubuğunu gösterir; 2 dakika işlem olmazsa ajan sekmeden kendiliğinden ayrılır.
-
-## Mağaza ve paketleme
-- Mağaza metinleri, izin gerekçeleri, veri beyanı: [STORE.md](STORE.md)
-- Gizlilik politikası: [PRIVACY.md](PRIVACY.md)
-- Yükleme paketi: `powershell -ExecutionPolicy Bypass -File scripts\pack-extension.ps1` → `dist/omni-browser-agent-<sürüm>.zip`
-- Eklenti adı ve açıklaması `extension/_locales/{en,tr}/messages.json` içinde.
-
-## Test
-```powershell
-cd tests
-Start-Process node mockserver.js
-node e2e.js
-```
-Test kendi portunda (17399) çalışır; gerçek köprüye ve senin Chrome'una dokunmaz. İzole bir headless Chrome açar, eklentiyi yükler ve 35 senaryo dener: araçlar, OpenAI uyumlu ve Anthropic ajan döngüleri, düşünce bloklarının imzasıyla geri gönderilmesi, onay akışı, MCP stdio, HTTP API, token ve origin reddi, iki MCP istemcisinin aracı üzerinden aktarımı.
-
-## Bilinen sınırlar
-- iframe içindeki öğeler ağaçta yalnızca `iframe` olarak görünür; içine girilmez.
-- `chrome://`, Chrome Web Mağazası gibi korumalı sayfalarda eklentiler çalışamaz; ajan bunu açık bir hata mesajıyla bildirir.
-- Ajan döngüsü yan panelde çalışır; panel kapanırsa devam eden görev durur. MCP çağrıları ise panel kapalıyken de çalışır.
-- Yerel AI modunda ekli görsel araca gönderilmez; ajan gerekirse ekran görüntüsünü kendisi alır.
-- Masaüstü uygulamasındaki Claude Code, uygulamanın dışında ayrıca bir kez `login` ister.
-
-## Lisans
-Kod [Apache License 2.0](LICENSE) ile lisanslıdır. "Omni Browser Agent" adı ve logosu bu lisansa dahil değildir (bkz. [NOTICE](NOTICE)); çatallar (fork) ve yeniden dağıtımlar farklı bir ad ve simge kullanmalıdır.
+## License
+Code: [Apache License 2.0](LICENSE). The "Omni Browser Agent" name and logo are not covered by the license (see [NOTICE](NOTICE)); forks and redistributions must use a different name and icon.

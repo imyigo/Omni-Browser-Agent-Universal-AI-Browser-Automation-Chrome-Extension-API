@@ -179,19 +179,22 @@ const CLI_AGENTS = {
     name: 'Claude Code',
     find: () => findCli(['claude'], [path.join(HOME, '.local', 'bin', IS_WIN ? 'claude.exe' : 'claude'), path.join(process.env.APPDATA || '', 'npm', 'claude.cmd')]) || findBundledClaude(),
     models: ['default', 'opus', 'sonnet', 'haiku', 'fable'],
-    note: 'Claude aboneliğin/girişinle çalışır, API anahtarı gerekmez.',
+    note: 'Uses your Claude sign-in/subscription; no API key.',
+    noteKey: 'note.claude',
   },
   codex: {
     name: 'OpenAI Codex CLI',
     find: () => findCli(['codex'], [path.join(process.env.APPDATA || '', 'npm', 'codex.cmd')]),
     models: ['default'],
-    note: 'ChatGPT girişinle çalışır (deneysel).',
+    note: 'Uses your ChatGPT sign-in (experimental).',
+    noteKey: 'note.codex',
   },
   gemini: {
     name: 'Gemini CLI',
     find: () => findCli(['gemini'], [path.join(process.env.APPDATA || '', 'npm', 'gemini.cmd')]),
     models: ['default'],
-    note: 'Google girişinle çalışır (deneysel).',
+    note: 'Uses your Google sign-in (experimental).',
+    noteKey: 'note.gemini',
   },
 };
 
@@ -214,7 +217,7 @@ function mcpApps() {
         return false;
       }
     });
-    if (hit) out.push({ id, name, mode: 'mcp', path: hit, note: 'Kendi MCP ayarına omni-browser eklenince bu tarayıcıyı kullanır.' });
+    if (hit) out.push({ id, name, mode: 'mcp', path: hit, note: 'Uses this browser once omni-browser is added to its MCP settings.', noteKey: 'note.mcpApp' });
   }
   return out;
 }
@@ -228,13 +231,14 @@ async function detectAgents(force = false) {
       const bin = a.find();
       if (!bin) return;
       const [ver, login] = await Promise.all([version(bin), loginStatus(id, bin)]);
-      const note = login && !login.loggedIn ? `Giriş yapılmamış: bir kez "node mcp/server.js login ${id}" çalıştır.` : a.note;
-      list.push({ id, name: a.name, mode: 'local', path: bin, version: ver, models: a.models, note, loggedIn: login ? login.loggedIn : null });
+      const needLogin = login && !login.loggedIn;
+      const note = needLogin ? `Not signed in: run "npx omni-browser-agent login ${id}" once.` : a.note;
+      list.push({ id, name: a.name, mode: 'local', path: bin, version: ver, models: a.models, note, noteKey: needLogin ? 'note.login' : a.noteKey, loggedIn: login ? login.loggedIn : null });
     }),
   );
   const [ollama, lms] = await Promise.all([httpJson('http://127.0.0.1:11434/api/tags'), httpJson('http://127.0.0.1:1234/v1/models')]);
-  if (ollama) list.push({ id: 'ollama', name: 'Ollama', mode: 'api-local', baseUrl: 'http://localhost:11434/v1', models: (ollama.models || []).map((m) => m.name), note: 'Yerel model sunucusu.' });
-  if (lms) list.push({ id: 'lmstudio', name: 'LM Studio', mode: 'api-local', baseUrl: 'http://localhost:1234/v1', models: (lms.data || []).map((m) => m.id), note: 'Yerel model sunucusu.' });
+  if (ollama) list.push({ id: 'ollama', name: 'Ollama', mode: 'api-local', baseUrl: 'http://localhost:11434/v1', models: (ollama.models || []).map((m) => m.name), note: 'Local model server.', noteKey: 'note.modelServer' });
+  if (lms) list.push({ id: 'lmstudio', name: 'LM Studio', mode: 'api-local', baseUrl: 'http://localhost:1234/v1', models: (lms.data || []).map((m) => m.id), note: 'Local model server.', noteKey: 'note.modelServer' });
   list.push(...mcpApps());
   const order = { local: 0, 'api-local': 1, mcp: 2 };
   list.sort((a, b) => order[a.mode] - order[b.mode] || a.name.localeCompare(b.name));
@@ -291,12 +295,12 @@ function lineReader(stream, onLine) {
 function runLocalAgent({ agent, model, prompt, sessionId, system, history, env }, emit) {
   const def = CLI_AGENTS[agent];
   if (!def) {
-    emit({ kind: 'done', error: `Bilinmeyen yerel ajan: ${agent}` });
+    emit({ kind: 'done', error: `Unknown local agent: ${agent}` });
     return { stop() {} };
   }
   const bin = def.find();
   if (!bin) {
-    emit({ kind: 'done', error: `${def.name} bu bilgisayarda bulunamadı.` });
+    emit({ kind: 'done', error: `${def.name} was not found on this computer.` });
     return { stop() {} };
   }
   fs.mkdirSync(WORK_DIR, { recursive: true });
@@ -429,8 +433,8 @@ function runLocalAgent({ agent, model, prompt, sessionId, system, history, env }
   child.on('close', (code) => {
     let error = state.error;
     if (stopped) error = 'Durduruldu.';
-    else if (error && /not logged in|please run \/login|login required|authenticat/i.test(error)) error = `${def.name} bu bilgisayarda giriş yapmamış. Bir kez terminalde "node mcp/server.js login ${agent}" çalıştırıp hesabınla giriş yap.`;
-    else if (!error && code && code !== 0) error = (stderr.trim().split('\n').slice(-4).join('\n') || `${def.name} ${code} koduyla kapandı.`).slice(0, 800);
+    else if (error && /not logged in|please run \/login|login required|authenticat/i.test(error)) error = `${def.name} is not signed in on this computer. Run "npx omni-browser-agent login ${agent}" once in a terminal and sign in with your account.`;
+    else if (!error && code && code !== 0) error = (stderr.trim().split('\n').slice(-4).join('\n') || `${def.name} exited with code ${code}.`).slice(0, 800);
     emit({ kind: 'done', sessionId: state.sessionId, usage: state.usage, cost: state.cost, error: error || null });
   });
   child.stdin.on('error', () => {});

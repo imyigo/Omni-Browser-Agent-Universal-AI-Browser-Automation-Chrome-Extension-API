@@ -2,6 +2,7 @@ import { TOOL_DEFS } from './lib/tool-defs.js';
 import { executeTool, describeTarget } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
+import { t, setLang } from './lib/i18n.js';
 
 const VERSION = chrome.runtime.getManifest().version;
 
@@ -9,9 +10,10 @@ const VERSION = chrome.runtime.getManifest().version;
 
 async function setup() {
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
+  setLang((await loadSettings()).language);
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: 'omni-ask', title: 'Omni\'ye sor: “%s”', contexts: ['selection'] });
-    chrome.contextMenus.create({ id: 'omni-summarize', title: 'Omni ile bu sayfayı özetle', contexts: ['page'] });
+    chrome.contextMenus.create({ id: 'omni-ask', title: t('ctx.ask'), contexts: ['selection'] });
+    chrome.contextMenus.create({ id: 'omni-summarize', title: t('ctx.summarize'), contexts: ['page'] });
   });
   chrome.alarms.create('omni-bridge', { periodInMinutes: 0.5 });
 }
@@ -21,8 +23,8 @@ chrome.runtime.onStartup.addListener(setup);
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
   const prompt =
     info.menuItemId === 'omni-ask'
-      ? `Bu sayfada seçtiğim metinle ilgili: “${info.selectionText}”\n\n`
-      : 'Bu sayfayı özetle.';
+      ? t('ctx.askPrompt', { text: info.selectionText })
+      : t('ctx.summarizePrompt');
   const autoSend = info.menuItemId === 'omni-summarize';
   // open() must run synchronously inside the user gesture.
   chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
@@ -46,6 +48,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return;
   }
   if (msg.type === 'settings-changed') {
+    loadSettings().then((s) => {
+      const before = t('ctx.ask');
+      setLang(s.language);
+      if (t('ctx.ask') !== before) setup();
+    });
     if (ws && ws.readyState === WebSocket.OPEN && currentUrl === targetUrlCache) sendHello(ws);
     reconnectSoon(100);
     return;
@@ -122,6 +129,7 @@ async function sendHello(sock) {
 async function connectBridge() {
   clearTimeout(retryTimer);
   const s = await loadSettings();
+  setLang(s.language);
   const mcp = s.mcp;
   const target = mcp.enabled && mcp.url ? (mcp.token ? `${mcp.url}${mcp.url.includes('?') ? '&' : '?'}token=${encodeURIComponent(mcp.token)}` : mcp.url) : '';
   targetUrlCache = target;
@@ -194,17 +202,17 @@ async function connectBridge() {
     }
   };
   sock.onerror = () => {
-    lastError = 'Köprüye bağlanılamadı. Bilgisayarda Omni köprüsü (mcp/server.js) çalışıyor mu?';
+    lastError = 'unreachable'; // translated by the panel
   };
   sock.onclose = (ev) => {
     clearInterval(pingTimer);
     if (ws !== sock) return;
     ws = null;
     state = 'error';
-    if (ev.code === 4001) lastError = `Köprü bu eklentiyi tanımadı. Bilgisayarda bir kez "node mcp/server.js trust ${chrome.runtime.id}" çalıştır ya da Ayarlar'a token gir (node mcp/server.js token).`;
+    if (ev.code === 4001) lastError = 'untrusted';
     for (const [runId, run] of localRuns) {
       try {
-        run.port.postMessage({ type: 'event', runId, event: { kind: 'done', error: 'Köprü bağlantısı koptu.' } });
+        run.port.postMessage({ type: 'event', runId, event: { kind: 'done', error: t('bridge.lost') } });
       } catch {}
     }
     localRuns.clear();
@@ -279,7 +287,7 @@ chrome.runtime.onConnect.addListener((port) => {
   port.onMessage.addListener(async (msg) => {
     if (msg.type === 'run') {
       if (!ws || ws.readyState !== WebSocket.OPEN) {
-        port.postMessage({ type: 'event', runId: msg.runId, event: { kind: 'done', error: 'Yerel AI modu için Omni köprüsü gerekli. Bilgisayarda "node mcp/server.js broker" çalıştır (ya da bir AI aracı onu başlatsın).' } });
+        port.postMessage({ type: 'event', runId: msg.runId, event: { kind: 'done', error: t('bridge.neededLocal') } });
         return;
       }
       localRuns.set(msg.runId, { port, mode: msg.mode || 'risky', alwaysAllowed: new Set(msg.alwaysAllowed || []), windowId: msg.windowId, approvals: new Map() });

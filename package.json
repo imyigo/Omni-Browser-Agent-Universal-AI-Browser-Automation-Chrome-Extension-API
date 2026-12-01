@@ -1,0 +1,43 @@
+{
+  "name": "omni-browser-agent",
+  "version": "1.2.0",
+  "description": "Bridge for the Omni Browser Agent Chrome extension: MCP server so any AI tool (Claude Code, Codex, Cursor, Antigravity…) can drive your Chrome, plus local AI mode without API keys.",
+  "bin": {
+    "omni-browser-agent": "mcp/server.js"
+  },
+  "files": [
+    "mcp/server.js",
+    "mcp/local-agents.js",
+    "mcp/ws-server.js",
+    "extension/package.json",
+    "extension/lib/tool-defs.js",
+    "README.md",
+    "README.tr.md",
+    "LICENSE",
+    "NOTICE"
+  ],
+  "scripts": {
+    "start": "node mcp/server.js broker",
+    "test": "node tests/e2e.js",
+    "pack:extension": "powershell -ExecutionPolicy Bypass -File scripts/pack-extension.ps1"
+  },
+  "engines": {
+    "node": ">=22"
+  },
+  "keywords": [
+    "mcp",
+    "model-context-protocol",
+    "browser-automation",
+    "chrome-extension",
+    "ai-agent",
+    "claude-code",
+    "codex",
+    "local-ai",
+    "ollama"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API.git"
+  },
+  "license": "Apache-2.0"
+}

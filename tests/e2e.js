@@ -233,6 +233,18 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   const badge = await c.eval(panel, `chrome.runtime.sendMessage({type:'bridge-status'}).then(s=>s.state+' '+s.activity.length)`);
   check('panel sees bridge status + activity', /^on [1-9]/.test(badge), badge);
 
+  // Language: English by default in this (en-US) Chrome, Turkish when chosen, then back.
+  const langOf = () => c.eval(panel, `[document.querySelector('[data-i18n="set.title"]').textContent, document.getElementById('input').placeholder.slice(0, 12), document.documentElement.lang].join('|')`);
+  const setLangUi = (v) => c.eval(panel, `(async()=>{const s=document.getElementById('setLanguage'); s.value='${v}'; s.dispatchEvent(new Event('change')); await new Promise(r=>setTimeout(r,300)); return 1})()`);
+  const autoUi = await langOf(); // follows this Chrome's UI language
+  await setLangUi('en');
+  const enUi = await langOf();
+  await setLangUi('tr');
+  const trUi = await langOf();
+  await setLangUi('auto');
+  const backUi = await langOf();
+  check('UI language switch (en / tr / auto)', enUi === 'Settings|Give Omni a |en' && trUi === "Ayarlar|Omni'ye bir |tr" && backUi === autoUi, `${autoUi} / ${enUi} / ${trUi} / ${backUi}`);
+
   mcp.kill();
   mcp2.kill();
   // screenshot of the panel UI for review
