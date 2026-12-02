@@ -36,6 +36,7 @@ const HOST = process.env.OMNI_HOST || '127.0.0.1';
 const CONFIG_DIR = path.join(os.homedir(), '.omni-browser-agent');
 const CONFIG_FILE = path.join(CONFIG_DIR, 'config.json');
 const CALL_TIMEOUT = Number(process.env.OMNI_CALL_TIMEOUT_MS || 120000);
+const BROWSER_WAIT_MS = Number(process.env.OMNI_BROWSER_WAIT_MS || 10000);
 
 const log = (...a) => process.stderr.write(`[omni] ${a.join(' ')}\n`);
 
@@ -203,9 +204,20 @@ function pushBrowsers() {
   for (const b of browsers.values()) if (b.ws.readyState === 1) b.ws.send(JSON.stringify({ type: 'browsers', browsers: list, self: b.id }));
 }
 
-function callBrowser(name, input, browserId, client) {
-  const b = pickBrowser(browserId);
-  if (!b) return Promise.resolve(textResult(browsersText(), true));
+// Right after an AI tool starts the bridge, the extension may need a moment to (re)connect.
+async function waitForBrowser(browserId, ms = BROWSER_WAIT_MS) {
+  const until = Date.now() + ms;
+  let b = pickBrowser(browserId);
+  while (!b && Date.now() < until) {
+    await new Promise((r) => setTimeout(r, 200));
+    b = pickBrowser(browserId);
+  }
+  return b;
+}
+
+async function callBrowser(name, input, browserId, client) {
+  const b = await waitForBrowser(browserId);
+  if (!b) return textResult(browsersText(), true);
   const id = crypto.randomUUID();
   return new Promise((resolve) => {
     const timer = setTimeout(() => {
@@ -228,7 +240,7 @@ async function brokerCall(name, input, session = {}) {
     return textResult(`Selected ${b.id} "${b.label}".`);
   }
   const browserId = input?.browserId || session.browserId;
-  if (browserId && !findBrowser(browserId)) return textResult(`Browser "${browserId}" is not connected.\n${browsersText()}`, true);
+  if (browserId && !findBrowser(browserId) && !(await waitForBrowser(browserId))) return textResult(`Browser "${browserId}" is not connected.\n${browsersText()}`, true);
   const clean = { ...(input || {}) };
   delete clean.browserId;
   return callBrowser(name, clean, browserId, session.client || 'mcp');

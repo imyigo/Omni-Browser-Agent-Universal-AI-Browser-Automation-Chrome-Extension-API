@@ -27,6 +27,8 @@ Ayarlar → API modelleri → sağlayıcıyı seç, anahtarı gir, **Listele** i
 | Ollama | Ollama tarayıcı eklentilerini varsayılan olarak engeller: bir kez `OLLAMA_ORIGINS=chrome-extension://*` ayarla ve Ollama'yı yeniden başlat. |
 | Görsel desteklemeyen modeller | Sağlayıcıda "Görsel destekli" seçeneğini kapat; ekran görüntüsü aracı o zaman modele verilmez. |
 
+**Dışa aktarma:** Başlıktaki indirme butonu açık sohbeti Markdown olarak kaydeder; Ayarlar → Veri → "Tüm sohbetleri dışa aktar" bütün sohbetleri tek bir `.md` dosyasında toplar. Yerel AI sohbetlerinde aynı oturuma terminalden devam etme komutu da yazar (`claude --resume <id>`).
+
 API anahtarları yalnızca bu cihazdaki `chrome.storage.local` alanında tutulur, senkronize edilmez.
 
 ### İzin modları

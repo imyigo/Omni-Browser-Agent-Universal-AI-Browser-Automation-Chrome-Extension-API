@@ -1,6 +1,7 @@
 import { runAgent } from './lib/agent.js';
 import { PRESETS, listModels, streamChat, kindOf } from './lib/providers.js';
 import { renderMarkdown } from './lib/markdown.js';
+import { conversationToMarkdown, downloadText, fileSafe } from './lib/export.js';
 import { t, setLang, applyI18n, locale } from './lib/i18n.js';
 import {
   loadSettings,
@@ -980,6 +981,27 @@ async function renderHistory(q) {
   }
 }
 
+function convModelName(c) {
+  const p = settings.profiles.find((x) => x.id === c.profileId);
+  return p ? profileTitle(p) + (isLocal(p) ? ' ' + t('model.local') : '') : '';
+}
+
+function exportCurrent() {
+  if (!conv.messages.length) return notice(t('exp.empty'));
+  const md = conversationToMarkdown(conv, { modelName: convModelName(conv), t, locale: locale() });
+  downloadText(`${fileSafe(conv.title)} - ${new Date().toISOString().slice(0, 10)}.md`, md);
+}
+
+async function exportAll() {
+  const parts = [];
+  for (const e of await listConversations()) {
+    const c = await loadConversation(e.id);
+    if (c && c.messages?.length) parts.push(conversationToMarkdown(c, { modelName: convModelName(c), t, locale: locale() }));
+  }
+  if (!parts.length) return alert(t('hist.empty'));
+  downloadText(`omni-chats-${new Date().toISOString().slice(0, 10)}.md`, parts.join('\n\n<br>\n\n'));
+}
+
 function newChat() {
   if (running) stop();
   conv = newConversation();
@@ -1310,6 +1332,8 @@ function bindUI() {
   });
   $('newChatBtn').onclick = newChat;
   $('historyBtn').onclick = openHistory;
+  $('exportBtn').onclick = exportCurrent;
+  $('exportAllBtn').onclick = exportAll;
   $('historySearch').oninput = (e) => renderHistory(e.target.value);
   $('settingsBtn').onclick = openSettings;
   document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => $(b.dataset.close).classList.add('hidden')));

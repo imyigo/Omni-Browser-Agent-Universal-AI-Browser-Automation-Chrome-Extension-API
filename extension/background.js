@@ -45,6 +45,11 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   }
   if (msg.type === 'bridge-status') {
     sendResponse(bridgeStatus());
+    // The panel was just opened: if the bridge is down, try again right away instead of waiting for the backoff.
+    if (state !== 'on' && state !== 'connecting') {
+      retryDelay = 1000;
+      reconnectSoon(0);
+    }
     return;
   }
   if (msg.type === 'settings-changed') {
@@ -69,6 +74,10 @@ let state = 'off'; // off | connecting | on | error
 let lastError = '';
 let retryTimer = null;
 let retryDelay = 1000;
+// Localhost connection attempts are cheap, so keep retrying often: the bridge usually appears when an AI tool
+// (Antigravity, Claude Code…) starts it. Retrying more often than every 30 s also keeps the service worker alive,
+// so reconnection does not have to wait for the 30 s alarm.
+const MAX_RETRY_MS = 3000;
 let pingTimer = null;
 let currentUrl = '';
 let targetUrlCache = '';
@@ -109,7 +118,7 @@ function reconnectSoon(ms) {
 function modelLabel(s) {
   const p = s.profiles.find((x) => x.id === (s.browserDefaultProfileId || s.activeProfileId)) || s.profiles[0];
   if (!p) return '';
-  return p.kind === 'local' ? `${p.name}${p.model && p.model !== 'default' ? ' · ' + p.model : ''} (yerel)` : `${p.model || p.name} (${p.name})`;
+  return p.kind === 'local' ? `${p.name}${p.model && p.model !== 'default' ? ' · ' + p.model : ''} (local)` : `${p.model || p.name} (${p.name})`;
 }
 
 async function sendHello(sock) {
@@ -154,6 +163,7 @@ async function connectBridge() {
     state = 'error';
     lastError = e.message;
     broadcast();
+    retryDelay = Math.min(Math.round(retryDelay * 1.5), MAX_RETRY_MS);
     return reconnectSoon(retryDelay);
   }
   ws = sock;
@@ -217,8 +227,8 @@ async function connectBridge() {
     }
     localRuns.clear();
     broadcast();
-    retryDelay = Math.min(retryDelay * 2, 30000);
     reconnectSoon(retryDelay);
+    retryDelay = Math.min(Math.round(retryDelay * 1.5), MAX_RETRY_MS);
   };
 }
 

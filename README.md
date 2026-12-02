@@ -44,6 +44,8 @@ Settings → API models → pick a provider, enter the key, **List** models, **T
 | Ollama | Ollama blocks browser extensions by default: set `OLLAMA_ORIGINS=chrome-extension://*` once and restart Ollama. |
 | Models without vision | Turn off "Vision" in the provider; the screenshot tool is then not offered. |
 
+**Export:** the download button in the header saves the current chat as Markdown; Settings → Data → "Export all chats" saves every chat in one `.md` file. Local AI chats include the command to continue the same session in the terminal (`claude --resume <id>`).
+
 API keys stay in `chrome.storage.local` on this device and are never synced.
 
 ### Permission modes
