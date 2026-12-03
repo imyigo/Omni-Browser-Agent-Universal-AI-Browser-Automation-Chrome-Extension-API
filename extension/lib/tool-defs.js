@@ -13,7 +13,7 @@ export const TOOL_DEFS = [
       properties: {
         filter: { type: 'string', enum: ['interactive', 'all'], description: 'Default "all".' },
         max_chars: { type: 'integer', description: 'Output limit, default 30000.' },
-        tabId: { type: 'integer', description: 'Target tab. Defaults to the active tab.' },
+        tabId: { type: 'integer', description: 'Target tab. Defaults to your working tab (the tab the task started in, or the last one you opened/switched to).' },
       },
     },
   },
@@ -160,13 +160,13 @@ export const TOOL_DEFS = [
   {
     name: 'tabs_list',
     risk: 'read',
-    description: 'List open tabs (id, title, url, active) in all normal windows.',
+    description: 'List open tabs (id, title, url) in all normal windows. Marks your working tab (>) and the tab the user is looking at (*).',
     input_schema: { type: 'object', properties: {} },
   },
   {
     name: 'tabs_create',
     risk: 'action',
-    description: 'Open a new tab (optionally with a URL) and make it the active tab that later tools use.',
+    description: 'Open a new tab (optionally with a URL) and make it your working tab that later tools use. It opens in the background, in your Omni tab group, so the user is not interrupted.',
     input_schema: {
       type: 'object',
       properties: { url: { type: 'string' } },
@@ -175,7 +175,7 @@ export const TOOL_DEFS = [
   {
     name: 'tabs_switch',
     risk: 'action',
-    description: 'Activate a tab by id so later tools act on it.',
+    description: 'Make a tab (by id) your working tab so later tools act on it. Works in the background: the user\'s current tab is not changed.',
     input_schema: {
       type: 'object',
       properties: { tabId: { type: 'integer' } },

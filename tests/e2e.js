@@ -13,12 +13,27 @@ const check = (name, ok, info = '') => {
   console.log(`${ok ? 'PASS' : 'FAIL'}  ${name}${info ? '  — ' + info : ''}`);
 };
 
+// Chrome binary: CHROME env var, else the usual install path for this OS.
+const CHROME =
+  process.env.CHROME ||
+  {
+    win32: 'C:/Program Files/Google/Chrome/Application/chrome.exe',
+    darwin: '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome',
+  }[process.platform] ||
+  ['/usr/bin/google-chrome', '/usr/bin/chromium', '/usr/bin/chromium-browser'].find((p) => fs.existsSync(p)) ||
+  'google-chrome';
+// HEADFUL=1 runs a real windowed Chrome (e.g. under xvfb-run on Linux): closest to what users see.
+const HEADLESS = process.env.HEADFUL !== '1';
+
 class Chrome {
   launch() {
     this.dir = fs.mkdtempSync(path.join(os.tmpdir(), 'omni-e2e-'));
+    const flags = ['--remote-debugging-pipe', '--enable-unsafe-extension-debugging', `--user-data-dir=${this.dir}`, '--no-first-run', '--no-default-browser-check', '--window-size=1280,900'];
+    if (HEADLESS) flags.unshift('--headless=new');
+    if (process.platform === 'linux' && process.getuid?.() === 0) flags.push('--no-sandbox');
     this.proc = spawn(
-      'C:/Program Files/Google/Chrome/Application/chrome.exe',
-      ['--headless=new', '--remote-debugging-pipe', '--enable-unsafe-extension-debugging', `--user-data-dir=${this.dir}`, '--no-first-run', '--no-default-browser-check', '--window-size=1280,900', 'about:blank'],
+      CHROME,
+      [...flags, 'about:blank'],
       { stdio: ['ignore', 'ignore', 'pipe', 'pipe', 'pipe'] },
     );
     this.proc.stderr.on('data', () => {});
@@ -170,6 +185,81 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   const thinkUI = await c.eval(panel, `document.querySelectorAll('details.thinking').length`);
   check('thinking shown in UI', thinkUI >= 1);
 
+  // ---- background work: the agent keeps working in its own tab (in an "Omni" tab group) while the user uses another tab
+  const { targetId: userTarget } = await c.send('Target.createTarget', { url: 'http://127.0.0.1:18999/page?user' });
+  await sleep(1200);
+  const userPage = await attach(c, userTarget);
+  const userTabId = await c.eval(panel, `chrome.tabs.query({url:'http://127.0.0.1:18999/page?user'}).then(t=>t[0].id)`);
+  const focusUser = () => c.eval(panel, `chrome.tabs.update(${userTabId}, {active:true}).then(()=>1)`);
+  const userActive = () => c.eval(panel, `chrome.tabs.get(${userTabId}).then(t=>t.active)`);
+  const groupOf = (id) => c.eval(panel, `chrome.tabs.get(${id}).then(t=>t.groupId===-1?null:chrome.tabGroups.get(t.groupId).then(g=>({id:g.id,title:g.title,color:g.color})))`);
+  await focusUser();
+  const begun = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'bg1', tabId:${tabId}})`);
+  let g = await groupOf(tabId);
+  check('run puts its tab in an orange "Omni" group', begun?.tabId === tabId && g?.title === 'Omni · working' && g?.color === 'orange', JSON.stringify(g));
+  const bgTool = (name, input = {}) => c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:${JSON.stringify(name)}, input:${JSON.stringify(input)}, ctx:{run:'bg1'}})`);
+  r = await bgTool('find', { query: 'Artır' });
+  const bgRef = (r.content[0].text.match(/button "Artır" \[ref=(e\d+)\]/) || [])[1];
+  check('tools target the working tab, not the tab the user is on', !!bgRef && (await userActive()), r.content[0].text.split('\n')[0]);
+  const before = +(await c.eval(page, 'c.textContent'));
+  r = await bgTool('click', { ref: bgRef });
+  const afterClick = +(await c.eval(page, 'c.textContent'));
+  r = await bgTool('find', { query: 'Ad' });
+  const adRef = (r.content[0].text.match(/textbox "Ad" \[ref=(e\d+)\]/) || [])[1];
+  await c.eval(page, `ad.value=''; 1`);
+  r = await bgTool('type', { ref: adRef, text: 'Arka' });
+  const typed = await c.eval(page, 'ad.value');
+  const userUntouched = await c.eval(userPage, `JSON.stringify([ad.value, c.textContent])`);
+  check('click + type land in the background tab; user tab untouched and still in front', afterClick === before + 1 && typed === 'Arka' && userUntouched === '["","0"]' && (await userActive()), `${before}->${afterClick} typed=${typed} user=${userUntouched}`);
+  r = await bgTool('screenshot');
+  const bgImg = r.content.find((x) => x.type === 'image');
+  check('screenshot of the background tab without switching tabs', !!bgImg && bgImg.data.length > 1000 && (await userActive()), r.content.find((x) => x.type === 'text')?.text);
+  if (bgImg) fs.writeFileSync(path.join(os.tmpdir(), 'omni-bg-shot.jpg'), Buffer.from(bgImg.data, 'base64'));
+  r = await bgTool('tabs_create', { url: 'http://127.0.0.1:18999/page?new' });
+  const newTabId = +((r.content[0].text.match(/Opened tab (\d+)/) || [])[1] || 0);
+  const gNew = newTabId ? await groupOf(newTabId) : null;
+  const newActive = newTabId ? await c.eval(panel, `chrome.tabs.get(${newTabId}).then(t=>t.active)`) : null;
+  check('tabs_create opens in the background inside the same group', newTabId && newActive === false && gNew?.id === g?.id && (await userActive()), r.content[0].text);
+  r = await bgTool('get_page_text');
+  check('new tab becomes the working tab', /page\?new/.test(r.content[0].text), r.content[0].text.split('\n')[1]);
+  r = await bgTool('tabs_list');
+  check('tabs_list marks working tab (>) and user tab (*)', new RegExp(`^> ${newTabId} `, 'm').test(r.content[0].text) && new RegExp(`^\\* ${userTabId} `, 'm').test(r.content[0].text), r.content[0].text.replace(/\n/g, ' | ').slice(0, 300));
+  r = await bgTool('tabs_switch', { tabId });
+  check('tabs_switch changes working tab without changing the user view', /in the background/.test(r.content[0].text) && (await userActive()), r.content[0].text);
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-state', run:'bg1', state:'approval'})`);
+  const gAppr = await groupOf(tabId);
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'bg1'})`);
+  const gDone = await groupOf(tabId);
+  check('group shows "needs you" while waiting for approval, "✓" when done', gAppr?.title === 'Omni · needs you' && gAppr?.color === 'yellow' && gDone?.title === 'Omni ✓' && gDone?.color === 'green', `${JSON.stringify(gAppr)} ${JSON.stringify(gDone)}`);
+  await c.eval(panel, `chrome.tabs.remove(${newTabId}).then(()=>1)`);
+
+  // Full agent loop from the panel: the user switches to another tab right after sending; the agent keeps
+  // working in the tab it started in.
+  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
+  await c.send('Page.reload', {}, panel);
+  await sleep(1500);
+  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
+  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
+  await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/page', active:true}).then(()=>1)`);
+  await sleep(1200);
+  await c.eval(panel, `document.getElementById('input').value='Formu doldur'; document.getElementById('sendBtn').click(); 1`);
+  await sleep(150);
+  await focusUser();
+  const chipWorking = await waitFor(() => c.eval(panel, `document.getElementById('tabChip').classList.contains('working') && document.getElementById('tabTitle').textContent`), 5000, 100);
+  const done3 = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu') && !document.getElementById('sendBtn').classList.contains('stop')`), 40000);
+  const st3 = await c.eval(page, `JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})`);
+  const user3 = await c.eval(userPage, `JSON.stringify({ad: ad.value, sayac: c.textContent})`);
+  const ui3 = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, ok: document.querySelectorAll('.tool.ok').length})`);
+  check(
+    'agent finishes the task in its own tab while the user is on another tab',
+    !!done3 && st3 === '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}' && user3 === '{"ad":"","sayac":"0"}' && (await userActive()) && ui3.tools === ui3.ok,
+    `${st3} user=${user3} ui=${JSON.stringify(ui3)}`,
+  );
+  check('panel tab chip shows the working tab during the run', chipWorking === 'Omni Test Page', String(chipWorking));
+  const g3 = await groupOf(tabId);
+  check('group marked done after the run', g3?.title === 'Omni ✓', JSON.stringify(g3));
+  await c.eval(panel, `chrome.tabs.update(${tabId}, {active:true}).then(()=>1)`);
+
   // ---- MCP bridge: real MCP stdio client -> server.js -> extension -> page
   const token = require('child_process').execFileSync('node', [MCP, 'token']).toString().trim();
   await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.mcp={enabled:true,url:'ws://127.0.0.1:17399/extension',token:${JSON.stringify(token)},label:'E2E Chrome'}; return chrome.storage.local.set({settings})}).then(()=>chrome.runtime.sendMessage({type:'settings-changed'}))`);
@@ -207,12 +297,15 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('extension connected to MCP broker', !!connected, connected ? connected.result.content[0].text : mcpErr);
   const fr = await rpc('tools/call', { name: 'find', arguments: { query: 'Artır', tabId } });
   check('MCP tools/call find', /button "Artır"/.test(fr.result?.content?.[0]?.text || ''), fr.result?.content?.[0]?.text);
+  const gMcp = await groupOf(tabId);
+  check('MCP client work is shown in an Omni tab group too', /^Omni/.test(gMcp?.title || ''), JSON.stringify(gMcp));
   const sr = await rpc('tools/call', { name: 'screenshot', arguments: { tabId } });
   check('MCP screenshot returns image content', sr.result?.content?.some((x) => x.type === 'image' && x.mimeType === 'image/jpeg'));
   // HTTP API
   const hr = await fetch('http://127.0.0.1:17399/call', { method: 'POST', headers: { authorization: 'Bearer ' + token, 'content-type': 'application/json' }, body: JSON.stringify({ name: 'get_page_text', input: { tabId } }) });
   const hj = await hr.json();
-  check('HTTP /call works', /Sayaç: 2/.test(hj.content?.[0]?.text || ''), hj.content?.[0]?.text?.slice(0, 60));
+  const sayacNow = await c.eval(page, 'c.textContent');
+  check('HTTP /call works', (hj.content?.[0]?.text || '').includes(`Sayaç: ${sayacNow}`), hj.content?.[0]?.text?.slice(0, 60));
   const bad = await fetch('http://127.0.0.1:17399/call', { method: 'POST', headers: { authorization: 'Bearer nope' }, body: '{}' });
   check('HTTP rejects bad token', bad.status === 401);
   const web = await fetch('http://127.0.0.1:17399/health', { headers: { origin: 'https://evil.example' } });

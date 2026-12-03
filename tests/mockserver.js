@@ -41,7 +41,7 @@ http
     let body = '';
     req.on('data', (d) => (body += d));
     req.on('end', () => {
-      if (req.url === '/page') {
+      if (req.url === '/page' || req.url.startsWith('/page?')) {
         res.writeHead(200, { 'content-type': 'text/html; charset=utf-8' });
         return res.end(PAGE);
       }

@@ -1,6 +1,8 @@
 // Browser tool executor. Runs ONLY in the background service worker so that a
 // single owner holds chrome.debugger sessions (side panel + MCP share it).
 
+import { t } from './i18n.js';
+
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const text = (t) => ({ content: [{ type: 'text', text: String(t) }] });
 const fail = (t) => ({ content: [{ type: 'text', text: String(t) }], isError: true });
@@ -9,15 +11,90 @@ const fail = (t) => ({ content: [{ type: 'text', text: String(t) }], isError: tr
 
 const RESTRICTED = /^(chrome|edge|about|devtools|chrome-extension|view-source):|^https:\/\/chromewebstore\.google\.com|^https:\/\/chrome\.google\.com\/webstore/;
 
-async function resolveTab(input, ctx) {
-  if (Number.isInteger(input.tabId)) {
-    try {
-      return await chrome.tabs.get(input.tabId);
-    } catch {
-      throw new Error(`Tab ${input.tabId} not found. Use tabs_list.`);
-    }
+// ---------------------------------------------------------------- agent workspace
+// Every run (a side panel chat, a local AI run, an MCP client) is bound to its own "working tab". Tools act on
+// that tab even while the user looks at another one, so the user is never blocked: clicks, typing and
+// screenshots go through the debugger to the (possibly hidden) tab. The working tab and every tab the agent
+// opens are put in an orange "Omni" tab group so it is visible in the tab strip where the agent works.
+
+const runs = new Map(); // runKey -> { tabId, groupId, ownGroup, state, lastUsed, mcp }
+const ourGroups = new Set(); // tab groups created by Omni (renamed per state; user groups are never renamed)
+let runsLoaded = null;
+
+function loadRuns() {
+  if (!runsLoaded) {
+    runsLoaded = chrome.storage.session
+      .get('omniRuns')
+      .then(({ omniRuns }) => {
+        for (const [k, v] of Object.entries(omniRuns?.runs || {})) if (!runs.has(k)) runs.set(k, v);
+        for (const g of omniRuns?.groups || []) ourGroups.add(g);
+      })
+      .catch(() => {});
   }
-  let windowId = ctx?.windowId;
+  return runsLoaded;
+}
+
+function saveRuns() {
+  chrome.storage.session.set({ omniRuns: { runs: Object.fromEntries(runs), groups: [...ourGroups] } }).catch(() => {});
+}
+
+let wsPref = { at: 0, bg: true, group: true };
+async function workspacePrefs() {
+  if (Date.now() - wsPref.at > 4000) {
+    const { settings } = await chrome.storage.local.get('settings').catch(() => ({}));
+    wsPref = { at: Date.now(), bg: settings?.workInBackground !== false, group: settings?.groupTabs !== false };
+  }
+  return wsPref;
+}
+
+const GROUP_LOOK = {
+  running: () => ({ title: t('group.running'), color: 'orange' }),
+  approval: () => ({ title: t('group.approval'), color: 'yellow' }),
+  done: () => ({ title: t('group.done'), color: 'green' }),
+};
+
+async function paintGroup(r) {
+  if (r.groupId == null || !r.ownGroup || !chrome.tabGroups) return;
+  try {
+    await chrome.tabGroups.update(r.groupId, GROUP_LOOK[r.state || 'running']());
+  } catch {
+    r.groupId = null;
+  }
+}
+
+// Put `tabId` into the run's group (creating the group on first use).
+async function joinGroup(r, tabId = r.tabId) {
+  if (!chrome.tabGroups || !(await workspacePrefs()).group) return;
+  try {
+    const tab = await chrome.tabs.get(tabId);
+    if (r.groupId != null && tab.groupId === r.groupId) return;
+    if (r.groupId != null) {
+      try {
+        await chrome.tabGroups.get(r.groupId);
+        await chrome.tabs.group({ groupId: r.groupId, tabIds: [tabId] });
+        return;
+      } catch {
+        r.groupId = null;
+      }
+    }
+    if (tab.groupId !== -1 && tab.groupId != null) {
+      // Already grouped: reuse an earlier Omni group, but never rename a group the user made.
+      r.groupId = tab.groupId;
+      r.ownGroup = ourGroups.has(tab.groupId);
+    } else {
+      r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+      r.ownGroup = true;
+      ourGroups.add(r.groupId);
+    }
+    await paintGroup(r);
+  } catch {}
+}
+
+function announce(key, r) {
+  chrome.runtime.sendMessage({ type: 'run-tab', run: key, tabId: r.tabId, state: r.state }).catch(() => {});
+}
+
+async function activeTabOf(windowId) {
   if (!Number.isInteger(windowId)) {
     try {
       windowId = (await chrome.windows.getLastFocused({ windowTypes: ['normal'] })).id;
@@ -27,6 +104,114 @@ async function resolveTab(input, ctx) {
   }
   const q = Number.isInteger(windowId) ? { active: true, windowId } : { active: true, lastFocusedWindow: true };
   const [tab] = await chrome.tabs.query(q);
+  return tab || null;
+}
+
+// Start a run bound to `tabId` (or the active tab of `windowId`).
+export async function beginRun(key, { tabId, windowId, mcp = false } = {}) {
+  await loadRuns();
+  if (!Number.isInteger(tabId)) tabId = (await activeTabOf(windowId))?.id;
+  if (!Number.isInteger(tabId)) return null;
+  const prev = runs.get(key);
+  const r = { tabId, groupId: prev?.groupId ?? null, ownGroup: prev?.ownGroup ?? false, state: 'running', lastUsed: Date.now(), mcp };
+  runs.set(key, r);
+  await joinGroup(r);
+  await paintGroup(r);
+  saveRuns();
+  announce(key, r);
+  return { tabId: r.tabId, groupId: r.groupId };
+}
+
+export async function endRun(key) {
+  await loadRuns();
+  const r = runs.get(key);
+  if (!r) return;
+  runs.delete(key);
+  r.state = 'done';
+  // Another run may still be working in the same group.
+  const busy = [...runs.values()].some((o) => o.groupId != null && o.groupId === r.groupId);
+  if (!busy) await paintGroup(r);
+  saveRuns();
+  announce(key, r);
+}
+
+export async function setRunState(key, state) {
+  await loadRuns();
+  const r = runs.get(key);
+  if (!r || r.state === state) return;
+  r.state = state;
+  await paintGroup(r);
+  saveRuns();
+  announce(key, r);
+}
+
+export async function runInfo(key) {
+  await loadRuns();
+  const r = runs.get(key);
+  return r ? { tabId: r.tabId, groupId: r.groupId, state: r.state } : null;
+}
+
+// MCP clients have no explicit start/end: bind on first use, release after a quiet period.
+export async function touchMcpRun(key, { tabId, windowId } = {}) {
+  await loadRuns();
+  const r = runs.get(key);
+  if (r) {
+    r.lastUsed = Date.now();
+    if (r.state !== 'running') await setRunState(key, 'running');
+    return;
+  }
+  await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true });
+}
+
+setInterval(async () => {
+  await loadRuns();
+  const now = Date.now();
+  for (const [key, r] of runs) {
+    // MCP clients: 3 min without calls. Panel runs end explicitly; 30 min is only a safety net.
+    if (now - r.lastUsed > (r.mcp ? 180000 : 1800000)) endRun(key);
+  }
+}, 30000);
+
+chrome.tabs.onReplaced.addListener((added, removed) => {
+  for (const r of runs.values()) if (r.tabId === removed) r.tabId = added;
+  saveRuns();
+});
+
+chrome.tabs.onRemoved.addListener(async (tabId) => {
+  await loadRuns();
+  for (const [key, r] of runs) {
+    if (r.tabId !== tabId || r.groupId == null) continue;
+    // Keep working in another tab of the same group, if there is one.
+    const rest = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
+    if (rest.length) {
+      r.tabId = rest[rest.length - 1].id;
+      announce(key, r);
+    }
+  }
+  saveRuns();
+});
+
+async function resolveTab(input, ctx) {
+  if (Number.isInteger(input.tabId)) {
+    try {
+      return await chrome.tabs.get(input.tabId);
+    } catch {
+      throw new Error(`Tab ${input.tabId} not found. Use tabs_list.`);
+    }
+  }
+  if (ctx?.run && (await workspacePrefs()).bg) {
+    await loadRuns();
+    const r = runs.get(ctx.run);
+    if (r) {
+      r.lastUsed = Date.now();
+      try {
+        return await chrome.tabs.get(r.tabId);
+      } catch {
+        throw new Error(`Your working tab (${r.tabId}) was closed. Open a new one with tabs_create, or pick one with tabs_list + tabs_switch.`);
+      }
+    }
+  }
+  const tab = await activeTabOf(ctx?.windowId);
   if (!tab) throw new Error('No active tab found.');
   return tab;
 }
@@ -102,6 +287,10 @@ async function attach(tabId) {
   sessions.set(tabId, { console: [], lastUsed: Date.now() });
   await cdp(tabId, 'Runtime.enable').catch(() => {});
   await cdp(tabId, 'Log.enable').catch(() => {});
+  // The working tab is often in the background: make the page behave as if focused (menus that close on blur,
+  // focus-dependent widgets) and keep Chrome from freezing it while the agent works.
+  await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+  await cdp(tabId, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
 }
 
 function cdp(tabId, method, params = {}) {
@@ -734,20 +923,38 @@ async function targetPoint(tab, input) {
 
 let lastCapture = 0;
 async function captureTab(tab) {
-  if (!tab.active) {
-    await chrome.tabs.update(tab.id, { active: true });
-    await sleep(250);
-  }
-  const wait = 550 - (Date.now() - lastCapture); // Chrome limits captureVisibleTab to ~2/s
-  if (wait > 0) await sleep(wait);
-  lastCapture = Date.now();
-  // Keep the agent cursor/glow out of what the model sees.
-  const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
+  const { bg } = await workspacePrefs();
   let dataUrl;
-  try {
-    dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 72 });
-  } finally {
-    if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
+  if (!tab.active && bg) {
+    // Background tab: capture through the debugger, without switching the user's tab.
+    await attach(tab.id);
+    const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
+    try {
+      const r = await Promise.race([
+        cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 72 }),
+        sleep(12000).then(() => {
+          throw new Error('Screenshot of the background tab timed out (is the window minimized?). Use read_page / get_page_text instead.');
+        }),
+      ]);
+      dataUrl = 'data:image/jpeg;base64,' + r.data;
+    } finally {
+      if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
+    }
+  } else {
+    if (!tab.active) {
+      await chrome.tabs.update(tab.id, { active: true });
+      await sleep(250);
+    }
+    const wait = 550 - (Date.now() - lastCapture); // Chrome limits captureVisibleTab to ~2/s
+    if (wait > 0) await sleep(wait);
+    lastCapture = Date.now();
+    // Keep the agent cursor/glow out of what the model sees.
+    const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
+    try {
+      dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 72 });
+    } finally {
+      if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
+    }
   }
   let css = null;
   try {
@@ -947,25 +1154,69 @@ const impl = {
     return text(`Now at: ${t.title || ''}\n${t.url}`);
   },
 
-  async tabs_list() {
+  async tabs_list(_input, ctx) {
+    await loadRuns();
+    const mine = ctx?.run ? runs.get(ctx.run)?.tabId : undefined;
     const tabs = await chrome.tabs.query({ windowType: 'normal' });
-    return text(tabs.map((t) => `${t.active ? '*' : ' '} ${t.id}  [win ${t.windowId}]  ${t.title || '(untitled)'} — ${t.url}`).join('\n') || 'No tabs.');
+    const lines = tabs.map((t) => `${t.id === mine ? '>' : t.active ? '*' : ' '} ${t.id}  [win ${t.windowId}]  ${t.title || '(untitled)'} — ${t.url}`);
+    const legend = mine !== undefined ? '\n\n> = your working tab (tools act on it by default), * = tab the user is looking at' : '';
+    return text((lines.join('\n') || 'No tabs.') + legend);
   },
 
   async tabs_create(input, ctx) {
-    const opts = { active: true };
+    await loadRuns();
+    let r = ctx?.run ? runs.get(ctx.run) : null;
+    const lazy = !r && !!ctx?.run && ctx.source === 'mcp';
+    const background = (!!r || lazy) && (await workspacePrefs()).bg;
+    const opts = { active: !background };
     if (input.url) opts.url = /^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : 'https://' + input.url;
-    if (Number.isInteger(ctx?.windowId)) opts.windowId = ctx.windowId;
+    const cur = r ? await chrome.tabs.get(r.tabId).catch(() => null) : null;
+    if (cur) {
+      opts.windowId = cur.windowId;
+      opts.index = cur.index + 1;
+    } else if (Number.isInteger(ctx?.windowId)) opts.windowId = ctx.windowId;
     const t = await chrome.tabs.create(opts);
+    if (lazy) {
+      await beginRun(ctx.run, { tabId: t.id, mcp: true });
+      r = runs.get(ctx.run);
+    } else if (r) {
+      r.tabId = t.id;
+      r.lastUsed = Date.now();
+      await joinGroup(r, t.id);
+      saveRuns();
+      announce(ctx.run, r);
+    }
     if (input.url) await waitForLoad(t.id);
     const fresh = await chrome.tabs.get(t.id);
-    return text(`Opened tab ${t.id}: ${fresh.title || ''} ${fresh.url || fresh.pendingUrl || ''}`);
+    const note = r ? ` It is now your working tab${background ? ' (opened in the background, in your tab group; the user keeps their own tab)' : ''}.` : '';
+    return text(`Opened tab ${t.id}: ${fresh.title || ''} ${fresh.url || fresh.pendingUrl || ''}.${note}`);
   },
 
-  async tabs_switch(input) {
-    const t = await chrome.tabs.update(input.tabId, { active: true });
-    await chrome.windows.update(t.windowId, { focused: true }).catch(() => {});
-    return text(`Switched to tab ${t.id}: ${t.title} — ${t.url}`);
+  async tabs_switch(input, ctx) {
+    await loadRuns();
+    let r = ctx?.run ? runs.get(ctx.run) : null;
+    if (!r && ctx?.run && ctx.source === 'mcp') {
+      await beginRun(ctx.run, { tabId: input.tabId, mcp: true });
+      r = runs.get(ctx.run);
+    }
+    if (r && (await workspacePrefs()).bg) {
+      const tab = await chrome.tabs.get(input.tabId).catch(() => null);
+      if (!tab) throw new Error(`Tab ${input.tabId} not found. Use tabs_list.`);
+      r.tabId = tab.id;
+      r.lastUsed = Date.now();
+      await joinGroup(r, tab.id);
+      saveRuns();
+      announce(ctx.run, r);
+      return text(`Now working in tab ${tab.id}: ${tab.title} — ${tab.url} (in the background; the user's view is unchanged).`);
+    }
+    const tab = await chrome.tabs.update(input.tabId, { active: true });
+    await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    if (r) {
+      r.tabId = tab.id;
+      saveRuns();
+      announce(ctx.run, r);
+    }
+    return text(`Switched to tab ${tab.id}: ${tab.title} — ${tab.url}`);
   },
 
   async tabs_close(input) {

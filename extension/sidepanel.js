@@ -139,7 +139,11 @@ function activeProfile() {
 
 async function refreshTab() {
   try {
-    const [tab] = await chrome.tabs.query({ active: true, windowId });
+    // While a run is going, show the agent's working tab (it may differ from the tab the user is looking at).
+    let tab = running?.tabId ? await chrome.tabs.get(running.tabId).catch(() => null) : null;
+    $('tabChip').classList.toggle('working', !!tab);
+    $('tabChip').title = tab ? t('tab.working') : '';
+    if (!tab) [tab] = await chrome.tabs.query({ active: true, windowId });
     if (!tab) return;
     $('tabTitle').textContent = tab.title || tab.url || '';
     $('tabFavicon').src = tab.favIconUrl || 'icons/icon16.png';
@@ -147,7 +151,22 @@ async function refreshTab() {
   } catch {}
 }
 chrome.tabs.onActivated.addListener((i) => i.windowId === windowId && refreshTab());
-chrome.tabs.onUpdated.addListener((_id, info, tab) => tab.active && tab.windowId === windowId && (info.title || info.status === 'complete') && refreshTab());
+chrome.tabs.onUpdated.addListener((id, info, tab) => (id === running?.tabId || (tab.active && tab.windowId === windowId)) && (info.title || info.status === 'complete') && refreshTab());
+
+// Each run gets its own working tab (and tab group) so the user can keep browsing while it works.
+function newRunKey() {
+  return 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+async function workingTab() {
+  const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+  return tab || null;
+}
+chrome.runtime.onMessage.addListener((msg) => {
+  if (msg?.type === 'run-tab' && running && msg.run === running.runId) {
+    running.tabId = msg.tabId;
+    refreshTab();
+  }
+});
 
 // ------------------------------------------------------------------ bridge status
 
@@ -537,8 +556,8 @@ async function send() {
   }
   let tabInfo = '';
   try {
-    const [tab] = await chrome.tabs.query({ active: true, windowId });
-    if (tab) tabInfo = `[Context: active tab id ${tab.id} · "${tab.title || ''}" · ${tab.url || ''} · ${new Date().toLocaleString(locale())}]`;
+    const tab = await workingTab();
+    if (tab) tabInfo = `[Context: your working tab id ${tab.id} · "${tab.title || ''}" · ${tab.url || ''} · ${new Date().toLocaleString(locale())}]`;
   } catch {}
   const content = [];
   if (tabInfo) content.push({ type: 'text', text: tabInfo, meta: true });
@@ -580,8 +599,16 @@ async function startRun() {
   conv.profileId = profile.id;
   if (isLocal(profile)) return startLocalRun(profile);
   const controller = new AbortController();
-  running = { controller };
+  const runId = newRunKey();
+  const startTab = await workingTab();
+  running = { controller, runId, tabId: startTab?.id };
   setRunning(true);
+  const ctx = { windowId, run: runId };
+  try {
+    const b = await chrome.runtime.sendMessage({ type: 'run-begin', run: runId, tabId: startTab?.id, windowId });
+    if (b?.tabId) running.tabId = b.tabId;
+  } catch {}
+  refreshTab();
   settings.permissionMode = $('modeSelect').value;
 
   let turn = null;
@@ -685,16 +712,19 @@ async function startRun() {
     async preview(call) {
       if (!['click', 'type', 'key', 'form_input', 'hover', 'navigate', 'javascript', 'tabs_close', 'tabs_create', 'tabs_switch'].includes(call.name)) return null;
       try {
-        return await chrome.runtime.sendMessage({ type: 'describe', name: call.name, input: call.input, ctx: { windowId } });
+        return await chrome.runtime.sendMessage({ type: 'describe', name: call.name, input: call.input, ctx });
       } catch {
         return null;
       }
     },
-    approve(call, preview) {
-      return approvalCard(turn, call, preview);
+    async approve(call, preview) {
+      chrome.runtime.sendMessage({ type: 'run-state', run: runId, state: 'approval' }).catch(() => {});
+      const d = await approvalCard(turn, call, preview);
+      chrome.runtime.sendMessage({ type: 'run-state', run: runId, state: 'running' }).catch(() => {});
+      return d;
     },
     execTool(call) {
-      return chrome.runtime.sendMessage({ type: 'tool', name: call.name, input: call.input, ctx: { windowId } });
+      return chrome.runtime.sendMessage({ type: 'tool', name: call.name, input: call.input, ctx });
     },
     save: () => saveConversation(conv),
   };
@@ -712,6 +742,7 @@ async function startRun() {
     running = null;
     pendingApproval = null;
     setRunning(false);
+    chrome.runtime.sendMessage({ type: 'run-end', run: runId }).catch(() => {});
     await saveConversation(conv);
     refreshTab();
   }
@@ -768,10 +799,12 @@ function transcriptForContext(limit = 12) {
 }
 
 async function startLocalRun(profile) {
-  const runId = 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  const runId = newRunKey();
   const controller = new AbortController();
-  running = { controller, runId };
+  const startTab = await workingTab();
+  running = { controller, runId, tabId: startTab?.id };
   setRunning(true);
+  refreshTab();
   settings.permissionMode = $('modeSelect').value;
   if (!(conv.alwaysAllowed instanceof Set)) conv.alwaysAllowed = new Set(conv.alwaysAllowed || []);
 
@@ -888,6 +921,7 @@ async function startLocalRun(profile) {
         mode: settings.permissionMode,
         alwaysAllowed: [...conv.alwaysAllowed],
         windowId,
+        tabId: startTab?.id,
       });
     } catch (e) {
       portHandlers.delete(onMsg);
@@ -1025,6 +1059,8 @@ function openSettings() {
   $('setShowCursor').checked = settings.showCursor !== false;
   $('setLanguage').value = settings.language || 'auto';
   $('setHumanPace').checked = settings.humanPace !== false;
+  $('setWorkInBackground').checked = settings.workInBackground !== false;
+  $('setGroupTabs').checked = settings.groupTabs !== false;
   renderDefaultProfileSelect();
   renderProfiles();
   refreshBridge();
@@ -1129,6 +1165,8 @@ async function saveGeneral() {
   settings.browserDefaultProfileId = $('setDefaultProfile').value || null;
   settings.showCursor = $('setShowCursor').checked;
   settings.humanPace = $('setHumanPace').checked;
+  settings.workInBackground = $('setWorkInBackground').checked;
+  settings.groupTabs = $('setGroupTabs').checked;
   $('modeSelect').value = settings.permissionMode;
   await saveSettings(settings);
   setTimeout(refreshBridge, 400);

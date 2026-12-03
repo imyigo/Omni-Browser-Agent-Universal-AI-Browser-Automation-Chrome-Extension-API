@@ -13,6 +13,8 @@ export const DEFAULT_SETTINGS = {
   browserDefaultProfileId: null, // the model this browser "feeds from" (shown to MCP clients)
   showCursor: true,
   humanPace: true, // natural mouse paths and per-character typing
+  workInBackground: true, // the agent keeps working in its own tab while the user uses other tabs
+  groupTabs: true, // put the agent's tabs in an "Omni" tab group
   language: 'auto', // 'auto' follows Chrome's UI language
   schema: 2,
 };

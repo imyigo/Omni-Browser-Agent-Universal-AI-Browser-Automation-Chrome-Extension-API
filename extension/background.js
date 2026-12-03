@@ -1,5 +1,5 @@
 import { TOOL_DEFS } from './lib/tool-defs.js';
-import { executeTool, describeTarget } from './lib/tools.js';
+import { executeTool, describeTarget, beginRun, endRun, setRunState, runInfo, touchMcpRun } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
 import { t, setLang } from './lib/i18n.js';
@@ -37,6 +37,23 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (!msg || typeof msg !== 'object') return;
   if (msg.type === 'tool') {
     executeTool(msg.name, msg.input, msg.ctx || {}).then(sendResponse);
+    return true;
+  }
+  // Side panel runs: bind the chat to its working tab (tab group), so the user can keep using other tabs.
+  if (msg.type === 'run-begin') {
+    beginRun(msg.run, { tabId: msg.tabId, windowId: msg.windowId }).then(sendResponse, () => sendResponse(null));
+    return true;
+  }
+  if (msg.type === 'run-end') {
+    endRun(msg.run).then(() => sendResponse(true), () => sendResponse(false));
+    return true;
+  }
+  if (msg.type === 'run-state') {
+    setRunState(msg.run, msg.state).then(() => sendResponse(true), () => sendResponse(false));
+    return true;
+  }
+  if (msg.type === 'run-info') {
+    runInfo(msg.run).then(sendResponse, () => sendResponse(null));
     return true;
   }
   if (msg.type === 'describe') {
@@ -202,7 +219,10 @@ async function connectBridge() {
         try {
           run.port.postMessage({ type: 'event', runId: msg.runId, event: msg.event });
         } catch {}
-        if (msg.event?.kind === 'done') localRuns.delete(msg.runId);
+        if (msg.event?.kind === 'done') {
+          localRuns.delete(msg.runId);
+          endRun(msg.runId).catch(() => {});
+        }
       }
     } else if (msg.type === 'reload') {
       chrome.runtime.reload();
@@ -224,6 +244,7 @@ async function connectBridge() {
       try {
         run.port.postMessage({ type: 'event', runId, event: { kind: 'done', error: t('bridge.lost') } });
       } catch {}
+      endRun(runId).catch(() => {});
     }
     localRuns.clear();
     broadcast();
@@ -242,12 +263,22 @@ async function handleCall(sock, msg) {
   const runId = String(msg.client || '').startsWith('local:') ? msg.client.slice(6) : null;
   const run = runId ? localRuns.get(runId) : null;
   const ctx = { source: 'mcp', windowId: run?.windowId };
+  if (run) ctx.run = runId;
+  else {
+    // External MCP clients get their own working tab too: bound on first call, released after a quiet period.
+    ctx.run = 'mcp:' + (msg.client || 'mcp');
+    if (!['tabs_list', 'tabs_create', 'tabs_switch', 'tabs_close', 'wait'].includes(msg.name)) {
+      await touchMcpRun(ctx.run, { tabId: msg.input?.tabId }).catch(() => {});
+    }
+  }
   if (run) {
     // Local-AI runs started from the side panel follow the panel's permission mode.
     const call = { id: msg.id, name: msg.name, input: msg.input || {} };
     const preview = await describeTarget(msg.name, msg.input || {}, ctx).catch(() => null);
     if (needsApproval(run.mode, call, preview, run.alwaysAllowed)) {
+      setRunState(runId, 'approval').catch(() => {});
       const decision = await askPanel(run, call, preview);
+      setRunState(runId, 'running').catch(() => {});
       if (decision === 'always') run.alwaysAllowed.add(call.name);
       if (decision !== 'allow' && decision !== 'always') {
         result = { content: [{ type: 'text', text: 'The user declined this action. Do not retry it; ask the user how to proceed or choose another approach.' }], isError: true };
@@ -302,6 +333,7 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       localRuns.set(msg.runId, { port, mode: msg.mode || 'risky', alwaysAllowed: new Set(msg.alwaysAllowed || []), windowId: msg.windowId, approvals: new Map() });
       mine.add(msg.runId);
+      await beginRun(msg.runId, { tabId: msg.tabId, windowId: msg.windowId }).catch(() => {});
       ws.send(JSON.stringify({ type: 'agent-run', runId: msg.runId, agent: msg.agent, model: msg.model, prompt: msg.prompt, sessionId: msg.sessionId, system: msg.system, history: msg.history }));
     } else if (msg.type === 'stop') {
       const run = localRuns.get(msg.runId);
@@ -325,6 +357,7 @@ chrome.runtime.onConnect.addListener((port) => {
       const run = localRuns.get(runId);
       if (run) for (const r of run.approvals.values()) r('deny');
       localRuns.delete(runId);
+      endRun(runId).catch(() => {});
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId }));
     }
   });

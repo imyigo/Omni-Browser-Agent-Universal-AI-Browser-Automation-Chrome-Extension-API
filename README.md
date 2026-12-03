@@ -88,6 +88,13 @@ Pick a tool under "Local AI" in the model menu and send a message. The bridge st
 ### Router: name your browsers
 Settings → **This browser · Router**: give each Chrome profile a name (e.g. `Office • work profile`) and choose the **model that feeds it**. All browsers connected to the bridge are listed. Over MCP, `browsers_list` shows names and models and `browser_select` accepts a name (`"office"`).
 
+### Works in the background, in its own tab group
+- A task runs in **its own working tab**: the tab you were on when you sent the message. That tab goes into an orange **Omni** tab group, and tabs the agent opens are added to it, in the background.
+- You can switch to other tabs and keep working. Clicks, typing and screenshots go to the agent's tab through the debugger; your tab is never brought forward or taken over.
+- The group title shows the state: `Omni · working`, `Omni · needs you` (an approval is waiting in the panel), `Omni ✓` (done).
+- External MCP clients get their own working tab too (the active tab at their first call, or the tab they name); it is released after 3 minutes without calls.
+- Both can be turned off in Settings (*Keep working in its own tab…*, *Put the tabs … into an "Omni" tab group*).
+
 ### Agent cursor and human pace
 - **Agent cursor:** while the agent works, an orange cursor glides to the target, a ripple marks clicks and the page gets an orange border. It never appears in screenshots; it can be turned off.
 - **Human pace** (on by default): curved pointer paths, short press-and-hold on clicks, letter-by-letter typing (texts over 600 characters are typed at once), notch-by-notch scrolling.
@@ -150,7 +157,7 @@ Endpoints: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST /c
 node tests/mockserver.js &
 node tests/e2e.js
 ```
-Runs on its own port (17399) and never touches your real bridge or Chrome. It starts an isolated headless Chrome, loads the extension and checks 36 scenarios: tools, OpenAI-compatible and Anthropic agent loops, thinking-block replay with signatures, approvals, MCP stdio, HTTP API, token and origin rejection, relaying between two MCP clients, and the language switch.
+Runs on its own port (17399) and never touches your real bridge or Chrome. It starts an isolated headless Chrome, loads the extension and checks 49 scenarios: tools, OpenAI-compatible and Anthropic agent loops, thinking-block replay with signatures, approvals, background work in the Omni tab group while another tab is in front, MCP stdio, HTTP API, token and origin rejection, relaying between two MCP clients, and the language switch. Set `CHROME=/path/to/chrome` to choose the browser, and `HEADFUL=1` for a real windowed Chrome (on Linux: `HEADFUL=1 xvfb-run -a node tests/e2e.js`).
 
 ## Known limits
 - Elements inside iframes are shown as `iframe` only.
