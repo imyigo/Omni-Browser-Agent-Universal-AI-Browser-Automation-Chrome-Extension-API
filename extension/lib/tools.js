@@ -90,7 +90,15 @@ async function joinGroup(r, tabId = r.tabId) {
   } catch {}
 }
 
+let runTabListener = null;
+export function setRunTabListener(fn) {
+  runTabListener = fn;
+}
+
 function announce(key, r) {
+  try {
+    runTabListener?.(key, r.tabId, r.state);
+  } catch {}
   chrome.runtime.sendMessage({ type: 'run-tab', run: key, tabId: r.tabId, state: r.state }).catch(() => {});
 }
 
@@ -143,6 +151,11 @@ export async function setRunState(key, state) {
   await paintGroup(r);
   saveRuns();
   announce(key, r);
+}
+
+export async function isOmniGroup(groupId) {
+  await loadRuns();
+  return ourGroups.has(groupId);
 }
 
 export async function runInfo(key) {
@@ -358,6 +371,84 @@ async function moveTo(tabId, x, y, modifiers = 0) {
     await sleep(rand(8, 18));
   }
   lastPointer.set(tabId, { x, y });
+}
+
+// A debugger mouse press focuses the tab's window: if that window is minimized or is not the one the user is
+// in, Chrome would bring it to the front. Then a "quiet" click is used instead: the pointer still moves through
+// the debugger (hover works, nothing is focused) and the press/release/click sequence is dispatched in the page
+// with user activation, so links, buttons, checkboxes, popups and file pickers keep working.
+async function pressStealsFocus(tab) {
+  try {
+    const w = await chrome.windows.get(tab.windowId);
+    return w.state === 'minimized' || !w.focused;
+  } catch {
+    return false;
+  }
+}
+
+async function pointerClick(tab, x, y, opts = {}) {
+  if (!(await pressStealsFocus(tab))) return trustedClick(tab.id, x, y, opts);
+  await attach(tab.id);
+  await moveTo(tab.id, x, y, opts.modifiers || 0);
+  if (await humanPace()) await sleep(rand(60, 140));
+  const r = await cdp(tab.id, 'Runtime.evaluate', {
+    expression: `(${pageQuietClick})(${JSON.stringify([x, y, opts.button || 'left', opts.clickCount || 1, opts.modifiers || 0])})`,
+    userGesture: true,
+    returnByValue: true,
+    awaitPromise: false,
+  });
+  if (r.exceptionDetails || !r.result?.value) throw new Error('Nothing to click at that point.');
+}
+
+function pageQuietClick([x, y, button, clickCount, mods]) {
+  let el = document.elementFromPoint(x, y);
+  while (el && el.shadowRoot) {
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  if (!el) return false;
+  const btn = { left: 0, middle: 1, right: 2 }[button] ?? 0;
+  const buttons = [1, 4, 2][btn];
+  const base = {
+    bubbles: true,
+    cancelable: true,
+    composed: true,
+    view: window,
+    clientX: x,
+    clientY: y,
+    screenX: x + (window.screenX || 0),
+    screenY: y + (window.screenY || 0),
+    button: btn,
+    altKey: !!(mods & 1),
+    ctrlKey: !!(mods & 2),
+    metaKey: !!(mods & 4),
+    shiftKey: !!(mods & 8),
+  };
+  const ptr = (type, extra = {}) => el.dispatchEvent(new PointerEvent(type, { ...base, pointerId: 1, pointerType: 'mouse', isPrimary: true, ...extra }));
+  const mouse = (type, extra = {}) => el.dispatchEvent(new MouseEvent(type, { ...base, ...extra }));
+  ptr('pointerover');
+  ptr('pointerenter', { bubbles: false });
+  mouse('mouseover');
+  mouse('mouseenter', { bubbles: false });
+  ptr('pointermove');
+  mouse('mousemove');
+  for (let i = 1; i <= clickCount; i++) {
+    const down = ptr('pointerdown', { buttons });
+    const md = down && mouse('mousedown', { buttons, detail: i });
+    if (md) {
+      const f = el.closest('input,textarea,select,button,a[href],summary,[tabindex],[contenteditable=""],[contenteditable="true"]');
+      if (f && typeof f.focus === 'function') f.focus({ preventScroll: true });
+      else if (document.activeElement && document.activeElement !== document.body && !document.activeElement.contains(el)) document.activeElement.blur();
+    }
+    ptr('pointerup');
+    mouse('mouseup', { detail: i });
+    if (btn === 0) mouse('click', { detail: i });
+    else if (btn === 1) mouse('auxclick', { detail: i });
+  }
+  if (btn === 0 && clickCount === 2) mouse('dblclick', { detail: 2 });
+  if (btn === 2) mouse('contextmenu');
+  return true;
 }
 
 async function trustedClick(tabId, x, y, { button = 'left', clickCount = 1, modifiers = 0 } = {}) {
@@ -921,22 +1012,39 @@ async function targetPoint(tab, input) {
 
 // ---------------------------------------------------------------- screenshot
 
+const withTimeout = (p, ms) => Promise.race([p, sleep(ms).then(() => null)]);
+
+// A hidden page may have no fresh frame to copy. If the plain capture does not answer, retry with a capture that
+// re-lays out the page at its own viewport size, which makes Chrome produce a new frame for it.
+async function hiddenScreenshot(tabId) {
+  const plain = await withTimeout(cdp(tabId, 'Page.captureScreenshot', { format: 'jpeg', quality: 72 }), 4000).catch(() => null);
+  if (plain?.data) return plain.data;
+  const m = await cdp(tabId, 'Page.getLayoutMetrics').catch(() => null);
+  const vp = m?.cssLayoutViewport || m?.layoutViewport;
+  const forced = await withTimeout(
+    cdp(tabId, 'Page.captureScreenshot', {
+      format: 'jpeg',
+      quality: 72,
+      captureBeyondViewport: true,
+      ...(vp ? { clip: { x: vp.pageX, y: vp.pageY, width: vp.clientWidth, height: vp.clientHeight, scale: 1 } } : {}),
+    }),
+    8000,
+  ).catch(() => null);
+  if (forced?.data) return forced.data;
+  throw new Error('Could not capture this tab while it is hidden. Use read_page / get_page_text instead.');
+}
+
 let lastCapture = 0;
 async function captureTab(tab) {
   const { bg } = await workspacePrefs();
+  const win = await chrome.windows.get(tab.windowId).catch(() => null);
   let dataUrl;
-  if (!tab.active && bg) {
-    // Background tab: capture through the debugger, without switching the user's tab.
+  if (bg && (!tab.active || win?.state === 'minimized')) {
+    // Hidden tab or minimized window: capture through the debugger, without switching tabs or restoring windows.
     await attach(tab.id);
     const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
     try {
-      const r = await Promise.race([
-        cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 72 }),
-        sleep(12000).then(() => {
-          throw new Error('Screenshot of the background tab timed out (is the window minimized?). Use read_page / get_page_text instead.');
-        }),
-      ]);
-      dataUrl = 'data:image/jpeg;base64,' + r.data;
+      dataUrl = 'data:image/jpeg;base64,' + (await hiddenScreenshot(tab.id));
     } finally {
       if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
     }
@@ -1023,7 +1131,7 @@ const impl = {
     const clickCount = Math.min(Math.max(input.click_count || 1, 1), 3);
     await showCursor(tab.id, 'click', p.x, p.y);
     try {
-      await trustedClick(tab.id, p.x, p.y, { button, clickCount, modifiers: parseModifiers(input.modifiers) });
+      await pointerClick(tab, p.x, p.y, { button, clickCount, modifiers: parseModifiers(input.modifiers) });
     } catch (e) {
       const ok = await inPage(tab.id, pageFallbackClick, [input.ref || null, p.x, p.y]);
       if (!ok) throw e;
@@ -1051,7 +1159,7 @@ const impl = {
       const p = await targetPoint(tab, input);
       await showCursor(tab.id, 'click', p.x, p.y);
       try {
-        await trustedClick(tab.id, p.x, p.y);
+        await pointerClick(tab, p.x, p.y);
       } catch {}
       const f = await inPage(tab.id, pageFocusRef, [input.ref, !!input.clear]);
       if (f.error) throw new Error(f.error);

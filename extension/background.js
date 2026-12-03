@@ -2,6 +2,7 @@ import { TOOL_DEFS } from './lib/tool-defs.js';
 import { executeTool, describeTarget, beginRun, endRun, setRunState, runInfo, touchMcpRun } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
+import { attachPort, configureRunner, runnerStatus } from './lib/runner.js';
 import { t, setLang } from './lib/i18n.js';
 
 const VERSION = chrome.runtime.getManifest().version;
@@ -51,6 +52,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.type === 'run-state') {
     setRunState(msg.run, msg.state).then(() => sendResponse(true), () => sendResponse(false));
     return true;
+  }
+  if (msg.type === 'runner-status') {
+    sendResponse(runnerStatus());
+    return;
   }
   if (msg.type === 'run-info') {
     runInfo(msg.run).then(sendResponse, () => sendResponse(null));
@@ -216,13 +221,10 @@ async function connectBridge() {
     } else if (msg.type === 'agent-event') {
       const run = localRuns.get(msg.runId);
       if (run) {
+        if (msg.event?.kind === 'done') localRuns.delete(msg.runId);
         try {
-          run.port.postMessage({ type: 'event', runId: msg.runId, event: msg.event });
+          run.handlers.event(msg.event);
         } catch {}
-        if (msg.event?.kind === 'done') {
-          localRuns.delete(msg.runId);
-          endRun(msg.runId).catch(() => {});
-        }
       }
     } else if (msg.type === 'reload') {
       chrome.runtime.reload();
@@ -240,13 +242,13 @@ async function connectBridge() {
     ws = null;
     state = 'error';
     if (ev.code === 4001) lastError = 'untrusted';
-    for (const [runId, run] of localRuns) {
-      try {
-        run.port.postMessage({ type: 'event', runId, event: { kind: 'done', error: t('bridge.lost') } });
-      } catch {}
-      endRun(runId).catch(() => {});
-    }
+    const lost = [...localRuns.values()];
     localRuns.clear();
+    for (const run of lost) {
+      try {
+        run.handlers.event({ kind: 'done', error: t('bridge.lost') });
+      } catch {}
+    }
     broadcast();
     reconnectSoon(retryDelay);
     retryDelay = Math.min(Math.round(retryDelay * 1.5), MAX_RETRY_MS);
@@ -263,7 +265,7 @@ async function handleCall(sock, msg) {
   const runId = String(msg.client || '').startsWith('local:') ? msg.client.slice(6) : null;
   const run = runId ? localRuns.get(runId) : null;
   const ctx = { source: 'mcp', windowId: run?.windowId };
-  if (run) ctx.run = runId;
+  if (run) ctx.run = run.wsKey;
   else {
     // External MCP clients get their own working tab too: bound on first call, released after a quiet period.
     ctx.run = 'mcp:' + (msg.client || 'mcp');
@@ -276,9 +278,7 @@ async function handleCall(sock, msg) {
     const call = { id: msg.id, name: msg.name, input: msg.input || {} };
     const preview = await describeTarget(msg.name, msg.input || {}, ctx).catch(() => null);
     if (needsApproval(run.mode, call, preview, run.alwaysAllowed)) {
-      setRunState(runId, 'approval').catch(() => {});
-      const decision = await askPanel(run, call, preview);
-      setRunState(runId, 'running').catch(() => {});
+      const decision = await run.handlers.approve(call, preview).catch(() => 'deny');
       if (decision === 'always') run.alwaysAllowed.add(call.name);
       if (decision !== 'allow' && decision !== 'always') {
         result = { content: [{ type: 'text', text: 'The user declined this action. Do not retry it; ask the user how to proceed or choose another approach.' }], isError: true };
@@ -305,61 +305,37 @@ chrome.alarms.onAlarm.addListener((a) => {
   if (a.name === 'omni-bridge' && (!ws || ws.readyState === WebSocket.CLOSED)) connectBridge();
 });
 
-// ------------------------------------------------------------------ local AI runs (side panel <-> broker)
+// ------------------------------------------------------------------ local AI runs (runner <-> broker)
+// Chats run in lib/runner.js (this service worker). A chat on a local CLI agent is started here on the broker;
+// its events go back to the runner, and its tool calls come in through handleCall with the chat's working tab.
 
-const localRuns = new Map(); // runId -> { port, mode, alwaysAllowed:Set, windowId, approvals: Map }
+const localRuns = new Map(); // runId -> { handlers, mode, alwaysAllowed:Set, windowId, wsKey }
 
-function askPanel(run, call, preview) {
-  return new Promise((resolve) => {
-    const key = call.id;
-    run.approvals.set(key, resolve);
-    try {
-      run.port.postMessage({ type: 'approve', key, call, preview });
-    } catch {
-      run.approvals.delete(key);
-      resolve('deny');
-    }
-  });
+function startLocal(params, handlers) {
+  const runId = 'l_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+  if (!ws || ws.readyState !== WebSocket.OPEN) {
+    setTimeout(() => handlers.event({ kind: 'done', error: t('bridge.neededLocal') }), 0);
+    return runId;
+  }
+  localRuns.set(runId, { handlers, mode: params.mode || 'risky', alwaysAllowed: new Set(params.alwaysAllowed || []), windowId: params.windowId, wsKey: params.wsKey });
+  ws.send(JSON.stringify({ type: 'agent-run', runId, agent: params.agent, model: params.model, prompt: params.prompt, sessionId: params.sessionId, system: params.system, history: params.history }));
+  return runId;
 }
 
+function stopLocal(runId) {
+  if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId }));
+}
+
+configureRunner({ local: { start: startLocal, stop: stopLocal } });
+
 chrome.runtime.onConnect.addListener((port) => {
+  if (port.name === 'omni-ui') return attachPort(port);
   if (port.name !== 'omni-local') return;
-  const mine = new Set();
-  port.onMessage.addListener(async (msg) => {
-    if (msg.type === 'run') {
-      if (!ws || ws.readyState !== WebSocket.OPEN) {
-        port.postMessage({ type: 'event', runId: msg.runId, event: { kind: 'done', error: t('bridge.neededLocal') } });
-        return;
-      }
-      localRuns.set(msg.runId, { port, mode: msg.mode || 'risky', alwaysAllowed: new Set(msg.alwaysAllowed || []), windowId: msg.windowId, approvals: new Map() });
-      mine.add(msg.runId);
-      await beginRun(msg.runId, { tabId: msg.tabId, windowId: msg.windowId }).catch(() => {});
-      ws.send(JSON.stringify({ type: 'agent-run', runId: msg.runId, agent: msg.agent, model: msg.model, prompt: msg.prompt, sessionId: msg.sessionId, system: msg.system, history: msg.history }));
-    } else if (msg.type === 'stop') {
-      const run = localRuns.get(msg.runId);
-      if (run) for (const r of run.approvals.values()) r('deny');
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId: msg.runId }));
-    } else if (msg.type === 'approval') {
-      for (const run of localRuns.values()) {
-        const r = run.approvals.get(msg.key);
-        if (r) {
-          run.approvals.delete(msg.key);
-          r(msg.decision);
-        }
-      }
-    } else if (msg.type === 'detect') {
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agents-detect', refresh: !!msg.refresh }));
-      else port.postMessage({ type: 'detect-failed' });
-    }
-  });
-  port.onDisconnect.addListener(() => {
-    for (const runId of mine) {
-      const run = localRuns.get(runId);
-      if (run) for (const r of run.approvals.values()) r('deny');
-      localRuns.delete(runId);
-      endRun(runId).catch(() => {});
-      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-stop', runId }));
-    }
+  // The panel only asks to (re)scan for AI tools on this computer here; results come with the bridge status.
+  port.onMessage.addListener((msg) => {
+    if (msg.type !== 'detect') return;
+    if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agents-detect', refresh: !!msg.refresh }));
+    else port.postMessage({ type: 'detect-failed' });
   });
 });
 

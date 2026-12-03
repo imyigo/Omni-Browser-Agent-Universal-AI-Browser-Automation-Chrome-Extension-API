@@ -75,8 +75,10 @@ Ayarlar → **Bu tarayıcı · Yönlendirici** kartında:
 - MCP tarafında `browsers_list` adları ve modelleri gösterir; `browser_select` adla da seçer (`"ofis"`).
 
 ### Arka planda, kendi sekme grubunda çalışır
+- **Her sekmenin kendi sohbeti var.** Sekme değiştirince panel o sekmenin sohbetini gösterir. Birden fazla sohbet aynı anda, her biri kendi sekmesinde ve grubunda çalışabilir. Başka sekmelerde çalışan ya da onayını bekleyen sohbetler mesaj kutusunun üstünde listelenir; tıklayınca o sekmeye gidersin.
+- Görevler panelde değil, eklentinin arka plan servisinde çalışır: paneli kapatmak görevi durdurmaz, tekrar açınca kaldığı yeri gösterir.
 - Görev **kendi çalışma sekmesinde** yürür: mesajı gönderdiğin anda açık olan sekme. Bu sekme turuncu **Omni** sekme grubuna alınır; ajanın açtığı yeni sekmeler de arka planda bu gruba eklenir.
-- Sen başka sekmelere geçip işine devam edebilirsin. Tıklama, yazma ve ekran görüntüsü ajanın sekmesine hata ayıklayıcı üzerinden gider; senin sekmen öne alınmaz, ekranın ele geçirilmez.
+- Sen başka sekmelere, pencerelere ya da uygulamalara geçip işine devam edebilirsin. Tıklama, yazma ve ekran görüntüsü ajanın sekmesine hata ayıklayıcı üzerinden gider; senin sekmen öne alınmaz, ekranın ele geçirilmez. Ajanın penceresi simge durumundaysa ya da senin kullandığın pencere değilse tıklamalar hata ayıklayıcı yerine sayfanın içinden verilir; çünkü hata ayıklayıcı tıklaması o pencereyi öne getirirdi.
 - Grup adı durumu gösterir: `Omni · çalışıyor`, `Omni · onay bekliyor` (panelde onay bekleyen bir işlem var), `Omni ✓` (bitti).
 - Harici MCP istemcileri de kendi çalışma sekmesini alır (ilk çağrıdaki aktif sekme ya da belirttikleri sekme); 3 dakika çağrı gelmezse bırakılır.
 - İkisi de Ayarlar'dan kapatılabilir (*Ben başka sekmeleri kullanırken…*, *Ajanın çalıştığı sekmeleri … gruba al*).
@@ -136,12 +138,12 @@ Uç noktalar: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST
 - Yükleme paketi: `npm run pack:extension` → `dist/omni-browser-agent-<sürüm>.zip`
 
 ## Test
-`node tests/mockserver.js &` ve ardından `node tests/e2e.js`. Test kendi portunda (17399) çalışır, gerçek köprüne ve Chrome'una dokunmaz. 49 senaryoyu dener; başka bir sekme öndeyken Omni grubunda arka planda çalışma ve dil değişimi de bunlara dahil. Tarayıcıyı `CHROME=/yol/chrome` ile seçebilirsin; gerçek pencereli Chrome için `HEADFUL=1` (Linux'ta `HEADFUL=1 xvfb-run -a node tests/e2e.js`).
+`node tests/mockserver.js &` ve ardından `node tests/e2e.js`. Test kendi portunda (17399) çalışır, gerçek köprüne ve Chrome'una dokunmaz. 61 senaryoyu dener; başka bir sekme öndeyken arka planda çalışma, aynı anda iki sohbet, panel kapalıyken devam eden görev, başka sekmeden gelen onay isteği, simge durumundaki ve odakta olmayan pencereler (`HEADFUL=1` ve bir pencere yöneticisiyle) ve dil değişimi de bunlara dahil. Tarayıcıyı `CHROME=/yol/chrome` ile seçebilirsin; gerçek pencereli Chrome için `HEADFUL=1` (Linux'ta `HEADFUL=1 xvfb-run -a node tests/e2e.js`).
 
 ## Bilinen sınırlar
 - iframe içindeki öğeler ağaçta yalnızca `iframe` olarak görünür.
 - Korumalı sayfalar (`chrome://`, Chrome Web Mağazası) eklentilerce kontrol edilemez; ajan bunu açıkça söyler.
-- Panelde başlatılan görev panel kapanınca durur; MCP çağrıları çalışmaya devam eder.
+- Simge durumundaki ya da kullanmadığın penceredeki tıklamalar işletim sistemi girdisi değil, sayfa olaylarıdır (kullanıcı etkileşimi sayılır): yalnızca gerçek tıklamayı kabul eden birkaç site için pencerenin önde olması gerekebilir.
 - Yerel AI modunda ekli görsel gönderilmez; ajan gerekirse ekran görüntüsünü kendisi alır.
 - Masaüstü uygulamasıyla gelen Claude Code, uygulamanın dışında çalışmak için bir kez `login` ister.
 

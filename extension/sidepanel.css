@@ -335,3 +335,13 @@ details.thinking .md { font-size: 12.5px; margin-top: 4px; white-space: pre-wrap
 .menu-group { font-size: 11px; font-weight: 700; color: var(--text-3); text-transform: uppercase; letter-spacing: .04em; padding: 6px 10px 2px; }
 .menu-item.ghost b { font-weight: 500; color: var(--accent); }
 .h-item .m { font-size: 10.5px; color: var(--text-3); margin-left: 6px; white-space: nowrap; }
+
+/* Chats running in other tabs (click to go there). */
+.other-runs { display: flex; flex-direction: column; gap: 4px; padding: 0 4px 6px; }
+.other-runs.hidden { display: none; }
+.other-run { display: flex; align-items: center; gap: 7px; width: 100%; text-align: left; border: 1px solid var(--border); background: transparent; color: var(--text-3); border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 11.5px; cursor: pointer; min-width: 0; }
+.other-run:hover { border-color: #d97757; color: inherit; }
+.other-run .dot { flex: none; width: 7px; height: 7px; border-radius: 50%; background: #d97757; animation: omni-breathe 1.4s ease-in-out infinite; }
+.other-run .t { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; }
+.other-run.needs { border-color: #e0a100; color: inherit; background: rgba(224, 161, 0, .09); }
+.other-run.needs .dot { background: #e0a100; }

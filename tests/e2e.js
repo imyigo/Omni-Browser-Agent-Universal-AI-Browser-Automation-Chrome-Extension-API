@@ -99,9 +99,9 @@ async function waitFor(fn, timeout = 20000, step = 250) {
 
   const { targetId: pageTarget } = await c.send('Target.createTarget', { url: 'http://127.0.0.1:18999/page' });
   await sleep(1200);
-  const { targetId: panelTarget } = await c.send('Target.createTarget', { url: `chrome-extension://${extId}/sidepanel.html`, background: true });
+  let { targetId: panelTarget } = await c.send('Target.createTarget', { url: `chrome-extension://${extId}/sidepanel.html`, background: true });
   await sleep(1500);
-  const panel = await attach(c, panelTarget);
+  let panel = await attach(c, panelTarget);
   const page = await attach(c, pageTarget);
   await c.send('Runtime.enable', {}, panel);
   await waitFor(() => c.eval(panel, "typeof chrome.tabs === 'object' && document.readyState === 'complete'"));
@@ -167,6 +167,11 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   await c.send('Page.reload', {}, panel);
   await sleep(1500);
   await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'claude-opus-5-5'`));
+  // Chats belong to tabs: after reloading the panel this tab still shows its chat. Start a new one.
+  const kept = await c.eval(panel, `document.body.innerText.includes('form dolduruldu')`);
+  check('a tab keeps its chat when the panel is reopened', kept);
+  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
+  await sleep(300);
   await c.eval(panel, `document.getElementById('input').value='Artır butonuna bas'; document.getElementById('sendBtn').click(); 1`);
   const appr = await waitFor(() => c.eval(panel, `!!document.querySelector('.approval .btn.primary')`), 20000);
   check('ask mode shows approval card', !!appr, appr ? await c.eval(panel, `document.querySelector('.approval .what').innerText`) : '');
@@ -233,32 +238,134 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('group shows "needs you" while waiting for approval, "✓" when done', gAppr?.title === 'Omni · needs you' && gAppr?.color === 'yellow' && gDone?.title === 'Omni ✓' && gDone?.color === 'green', `${JSON.stringify(gAppr)} ${JSON.stringify(gDone)}`);
   await c.eval(panel, `chrome.tabs.remove(${newTabId}).then(()=>1)`);
 
-  // Full agent loop from the panel: the user switches to another tab right after sending; the agent keeps
-  // working in the tab it started in.
+  // Full agent loop from the panel: the user switches to another tab right after sending. The agent keeps
+  // working in the tab it started in; the panel shows the chat of whichever tab is in front.
+  const showTab = async (id) => {
+    await c.eval(panel, `chrome.tabs.update(${id}, {active:true}).then(()=>1)`);
+    await sleep(500);
+  };
+  const running = () => c.eval(panel, `chrome.runtime.sendMessage({type:'runner-status'})`);
+  const fresh = async (id, q = '') => {
+    await c.eval(panel, `chrome.tabs.update(${id}, {url:'http://127.0.0.1:18999/page${q}'}).then(()=>1)`);
+    await sleep(900);
+  };
+  const formOf = (id) => c.eval(panel, `chrome.scripting.executeScript({target:{tabId:${id}}, world:'MAIN', func:()=>JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})}).then(r=>r[0].result)`);
+  const FILLED = '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}';
+  const sendIn = async (id, text) => {
+    await showTab(id);
+    await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
+    await sleep(300);
+    await c.eval(panel, `document.getElementById('input').value=${JSON.stringify(text)}; document.getElementById('sendBtn').click(); 1`);
+  };
   await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
   await c.send('Page.reload', {}, panel);
   await sleep(1500);
   await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
-  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
-  await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/page', active:true}).then(()=>1)`);
-  await sleep(1200);
-  await c.eval(panel, `document.getElementById('input').value='Formu doldur'; document.getElementById('sendBtn').click(); 1`);
-  await sleep(150);
-  await focusUser();
+  await fresh(tabId);
+  await sendIn(tabId, 'Formu doldur yavaş');
   const chipWorking = await waitFor(() => c.eval(panel, `document.getElementById('tabChip').classList.contains('working') && document.getElementById('tabTitle').textContent`), 5000, 100);
-  const done3 = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu') && !document.getElementById('sendBtn').classList.contains('stop')`), 40000);
-  const st3 = await c.eval(page, `JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})`);
+  await focusUser();
+  await sleep(500);
+  const userView = await c.eval(panel, `({empty: !!document.querySelector('#messages .empty'), stop: document.getElementById('sendBtn').classList.contains('stop')})`);
+  check('switching tabs shows that tab\'s own (empty) chat while the other runs', userView.empty && !userView.stop, JSON.stringify(userView));
+  const done3 = await waitFor(async () => (await running()).length === 0 && (await formOf(tabId)) === FILLED, 40000, 300);
   const user3 = await c.eval(userPage, `JSON.stringify({ad: ad.value, sayac: c.textContent})`);
-  const ui3 = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, ok: document.querySelectorAll('.tool.ok').length})`);
-  check(
-    'agent finishes the task in its own tab while the user is on another tab',
-    !!done3 && st3 === '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}' && user3 === '{"ad":"","sayac":"0"}' && (await userActive()) && ui3.tools === ui3.ok,
-    `${st3} user=${user3} ui=${JSON.stringify(ui3)}`,
-  );
+  check('agent finishes the task in its own tab while the user is on another tab', !!done3 && user3 === '{"ad":"","sayac":"0"}' && (await userActive()), `${await formOf(tabId)} user=${user3}`);
   check('panel tab chip shows the working tab during the run', chipWorking === 'Omni Test Page', String(chipWorking));
+  await showTab(tabId);
+  const back = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu') && ({tools: document.querySelectorAll('.tool').length, ok: document.querySelectorAll('.tool.ok').length})`), 5000);
+  check('back on that tab, the panel shows the finished chat with all tool cards', back && back.tools === 7 && back.ok === 7, JSON.stringify(back));
   const g3 = await groupOf(tabId);
   check('group marked done after the run', g3?.title === 'Omni ✓', JSON.stringify(g3));
-  await c.eval(panel, `chrome.tabs.update(${tabId}, {active:true}).then(()=>1)`);
+
+  // Two chats at once, each in its own tab.
+  const { targetId: secondTarget } = await c.send('Target.createTarget', { url: 'http://127.0.0.1:18999/page?second', background: true });
+  await sleep(1200);
+  const tab2 = await c.eval(panel, `chrome.tabs.query({url:'http://127.0.0.1:18999/page?second'}).then(t=>t[0].id)`);
+  await fresh(tabId);
+  await sendIn(tabId, 'Formu doldur yavaş');
+  await sendIn(tab2, 'Formu doldur yavaş');
+  const both = await waitFor(async () => (await running()).length === 2, 8000, 100);
+  const twoDone = await waitFor(async () => (await running()).length === 0, 60000, 300);
+  const f1 = await formOf(tabId);
+  const f2 = await formOf(tab2);
+  check('two chats run at the same time in two tabs', !!both && !!twoDone && f1 === FILLED && f2 === FILLED, `${JSON.stringify(both)} ${f1} ${f2}`);
+  const g1 = await groupOf(tabId);
+  const g2 = await groupOf(tab2);
+  check('each chat has its own tab group', g1 && g2 && g1.id !== g2.id, `${JSON.stringify(g1)} ${JSON.stringify(g2)}`);
+  const v2 = await c.eval(panel, `document.body.innerText.includes('form dolduruldu') && document.querySelectorAll('.tool.ok').length`);
+  await showTab(tabId);
+  const v1 = await c.eval(panel, `document.body.innerText.includes('form dolduruldu') && document.querySelectorAll('.tool.ok').length`);
+  check('panel shows the right chat for each tab', v1 === 7 && v2 === 7, `${v1} ${v2}`);
+
+  // A chat in another tab waits for approval: the panel says so; one click goes there and shows the card.
+  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p2'; settings.permissionMode='ask'; return chrome.storage.local.set({settings})})`);
+  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'claude-opus-5-5'`));
+  await fresh(tab2, '?second');
+  await sendIn(tab2, 'Artır butonuna bas');
+  await waitFor(async () => (await running())[0], 5000, 100);
+  await showTab(tabId);
+  const strip = await waitFor(() => c.eval(panel, `document.querySelector('.other-run.needs')?.innerText`), 15000, 200);
+  const g2a = await groupOf(tab2);
+  check('another tab\'s chat waiting for approval shows in the panel and in its group', !!strip && g2a?.title === 'Omni · needs you', `${strip} ${JSON.stringify(g2a)}`);
+  await c.eval(panel, `document.querySelector('.other-run.needs').click(); 1`);
+  const card = await waitFor(() => c.eval(panel, `!!document.querySelector('.approval:not(.done) .btn.primary')`), 5000, 100);
+  if (card) await c.eval(panel, `document.querySelector('.approval:not(.done) .btn.primary').click(); 1`);
+  const apprDone = await waitFor(async () => (await running()).length === 0 && c.eval(panel, `document.body.innerText.includes('Anthropic akışı tamam')`), 20000, 200);
+  const cnt2 = await formOf(tab2);
+  check('clicking it opens that chat, approving there finishes the task', !!card && !!apprDone && JSON.parse(cnt2).sayac === '1', cnt2);
+  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
+  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
+
+  // Closing the panel does not stop the run.
+  await fresh(tabId);
+  await sendIn(tabId, 'Formu doldur yavaş');
+  await waitFor(async () => (await running()).length === 1, 5000, 100);
+  await c.send('Target.closeTarget', { targetId: panelTarget });
+  await sleep(500);
+  const swSession = await attach(c, sw.targetId);
+  const closedDone = await waitFor(async () => (await c.eval(swSession, `chrome.scripting.executeScript({target:{tabId:${tabId}}, world:'MAIN', func:()=>ad.value+'|'+ok.checked}).then(r=>r[0].result)`)) === 'Ada|true', 40000, 400);
+  check('a run keeps going when the side panel is closed', !!closedDone);
+  const { targetId: panel2Target } = await c.send('Target.createTarget', { url: `chrome-extension://${extId}/sidepanel.html`, background: true });
+  await sleep(1500);
+  panel = await attach(c, panel2Target);
+  panelTarget = panel2Target;
+  await c.send('Runtime.enable', {}, panel);
+  await showTab(tabId);
+  const reopened = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu')`), 20000);
+  check('reopened panel shows the chat that finished while it was closed', !!reopened);
+
+  // The agent's tab is in another window that is minimized, or not the window the user is in: clicks and
+  // screenshots must not restore or focus it.
+  const winA = await c.eval(panel, `chrome.windows.create({url:'http://127.0.0.1:18999/page?win', focused:false, width:900, height:700}).then(w=>({w:w.id, t:w.tabs[0].id}))`);
+  await sleep(1200);
+  const userWin = await c.eval(panel, `chrome.tabs.get(${userTabId}).then(t=>t.windowId)`);
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'q1', tabId:${winA.t}})`);
+  const qTool = (name, input = {}) => c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:${JSON.stringify(name)}, input:${JSON.stringify(input)}, ctx:{run:'q1'}})`);
+  const winState = () => c.eval(panel, `Promise.all([chrome.windows.get(${winA.w}), chrome.windows.getLastFocused()]).then(([a,f])=>a.state+(f.id===${winA.w}?'+focused':''))`);
+  const countA = () => c.eval(panel, `chrome.scripting.executeScript({target:{tabId:${winA.t}}, world:'MAIN', func:()=>c.textContent+'|'+ad.value}).then(r=>r[0].result)`);
+  const refQ = async (q, re) => ((await qTool('find', { query: q })).content[0].text.match(re) || [])[1];
+  await c.eval(panel, `chrome.windows.update(${winA.w}, {state:'minimized'}).then(()=>1)`);
+  await sleep(800);
+  if ((await winState()) !== 'minimized') {
+    console.log('SKIP  minimized-window checks (no window manager: run with HEADFUL=1 under a WM, e.g. xvfb-run sh -c "openbox & node tests/e2e.js")');
+  } else {
+    await qTool('click', { ref: await refQ('Artır', /button "Artır" \[ref=(e\d+)\]/) });
+    await qTool('type', { ref: await refQ('Ad', /textbox "Ad" \[ref=(e\d+)\]/), text: 'Gizli' });
+    const shotMin = await qTool('screenshot');
+    const afterMin = await winState();
+    check('minimized window: click, type and screenshot work and the window stays minimized', afterMin === 'minimized' && (await countA()) === '1|Gizli' && shotMin.content.some((x) => x.type === 'image'), `${afterMin} ${await countA()}`);
+    await c.eval(panel, `chrome.windows.update(${winA.w}, {state:'normal'}).then(()=>chrome.windows.update(${userWin}, {focused:true})).then(()=>1)`);
+    await sleep(800);
+    if ((await winState()) !== 'normal') console.log('SKIP  unfocused-window check (this Chrome cannot move focus between windows; run HEADFUL=1 under a WM)');
+    else {
+      await qTool('click', { ref: await refQ('Artır', /button "Artır" \[ref=(e\d+)\]/) });
+      await sleep(300);
+      const afterUnf = await winState();
+      check('window the user is not in: a click does not bring it to the front', afterUnf === 'normal' && (await countA()).startsWith('2|'), `${afterUnf} ${await countA()}`);
+    }
+  }
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'q1'}).then(()=>chrome.windows.remove(${winA.w})).then(()=>1)`);
 
   // ---- MCP bridge: real MCP stdio client -> server.js -> extension -> page
   const token = require('child_process').execFileSync('node', [MCP, 'token']).toString().trim();

@@ -94,9 +94,19 @@ export async function loadConversation(id) {
   return c || null;
 }
 
-export async function saveConversation(conv) {
+// Several chats can run at once (in the service worker); writes to the shared index are queued so that one
+// save never overwrites another's index entry.
+let writeQueue = Promise.resolve();
+const queued = (fn) => (writeQueue = writeQueue.then(fn, fn));
+
+export function saveConversation(conv) {
+  return queued(() => writeConversation(conv));
+}
+
+async function writeConversation(conv) {
   conv.updatedAt = Date.now();
   const stored = { ...conv, alwaysAllowed: [...(conv.alwaysAllowed || [])] };
+  for (const k of Object.keys(stored)) if (k.startsWith('__')) delete stored[k];
   const index = await listConversations();
   const entry = { id: conv.id, title: conv.title || '', updatedAt: conv.updatedAt };
   const next = [entry, ...index.filter((e) => e.id !== conv.id)];
@@ -105,7 +115,11 @@ export async function saveConversation(conv) {
   if (drop.length) await chrome.storage.local.remove(drop.map((e) => 'conv:' + e.id));
 }
 
-export async function deleteConversation(id) {
+export function deleteConversation(id) {
+  return queued(() => removeConversation(id));
+}
+
+async function removeConversation(id) {
   const index = await listConversations();
   await chrome.storage.local.set({ convIndex: index.filter((e) => e.id !== id) });
   await chrome.storage.local.remove('conv:' + id);

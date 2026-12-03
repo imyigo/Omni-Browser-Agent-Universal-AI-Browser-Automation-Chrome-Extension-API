@@ -9,7 +9,7 @@ const PAGE = `<!doctype html><html><head><title>Omni Test Page</title></head><bo
 <script>console.log('page loaded'); </script>
 </body></html>`;
 const log = [];
-function sse(res, chunks, delay = 5) {
+function sseRaw(res, chunks, delay = 5) {
   res.writeHead(200, { 'content-type': 'text/event-stream' });
   let i = 0;
   const next = () => {
@@ -57,6 +57,9 @@ http
       if (req.url === '/v1/chat/completions') {
         const b = JSON.parse(body);
         const nTool = b.messages.filter((m) => m.role === 'tool').length;
+        // "yavaş" (slow) in the task: stream slowly, so that several chats are running at the same time.
+        const slow = body.includes('yavaş');
+        const sse = (r, chunks) => sseRaw(r, chunks, slow ? 45 : 5);
         const tt = b.messages.filter((m) => m.role === 'tool').map((t) => t.content).join('\n');
         log.push({ api: 'openai', nTool, tools: (b.tools || []).length, hasImageMsg: b.messages.some((m) => Array.isArray(m.content) && m.content.some((p) => p.type === 'image_url')) });
         if (!b.tools || !b.tools.length) return sse(res, [oaiChunk({ content: 'OK' }), oaiChunk({}, 'stop'), 'data: [DONE]\n\n']);
@@ -83,6 +86,7 @@ http
         return sse(res, [oaiChunk({ content: 'Tamamlandı: **form dolduruldu**.\n\n| alan | değer |\n|---|---|\n| ad | Ada |' }), oaiChunk({}, 'stop'), 'data: [DONE]\n\n']);
       }
       if (req.url === '/anthropic/v1/messages') {
+        const sse = sseRaw;
         const b = JSON.parse(body);
         const toolResults = b.messages.filter((m) => m.role === 'user' && Array.isArray(m.content) && m.content.some((c) => c.type === 'tool_result'));
         const asst = b.messages.filter((m) => m.role === 'assistant');

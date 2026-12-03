@@ -1,4 +1,3 @@
-import { runAgent } from './lib/agent.js';
 import { PRESETS, listModels, streamChat, kindOf } from './lib/providers.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { conversationToMarkdown, downloadText, fileSafe } from './lib/export.js';
@@ -9,7 +8,6 @@ import {
   newProfile,
   listConversations,
   loadConversation,
-  saveConversation,
   deleteConversation,
   newConversation,
   newLocalProfile,
@@ -25,22 +23,51 @@ const el = (tag, cls, html) => {
 const escapeHtml = (s) => String(s ?? '').replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' })[c]);
 
 let settings;
-let conv = newConversation();
-let running = null; // { controller }
+let conv = newConversation(); // the chat of the tab this panel shows (a draft until the first message)
 let windowId = null;
+let viewTabId = null; // the tab this panel shows the chat of
+let viewRun = { running: false, tabId: null }; // the shown chat's run, if any (it lives in the service worker)
+let live = null; // live part of the running turn: { msg, results, running, approval }
+let resultsById = new Map();
+let liveTurn = null;
+let approvalKey = null;
+const drafts = new Map(); // tabId -> unsent text
 let pendingShot = null; // {mediaType, data}
-let pendingApproval = null; // resolve fn
 let editingProfile = null;
-let port = null; // long-lived connection to background for local-AI runs
+let port = null; // connection to background for detecting local AI tools
+let ui = null; // connection to the runner (lib/runner.js) in the service worker
 let lastBridge = null;
-const portHandlers = new Set();
+let stateWaiter = null;
 
 function localPort() {
   if (port) return port;
   port = chrome.runtime.connect({ name: 'omni-local' });
-  port.onMessage.addListener((m) => portHandlers.forEach((h) => h(m)));
+  port.onMessage.addListener(() => {});
   port.onDisconnect.addListener(() => (port = null));
   return port;
+}
+
+function uiPort() {
+  if (ui) return ui;
+  ui = chrome.runtime.connect({ name: 'omni-ui' });
+  ui.onMessage.addListener(onRunner);
+  ui.onDisconnect.addListener(() => {
+    // The service worker restarted: reconnect and load the chat again.
+    ui = null;
+    setTimeout(() => viewTab(viewTabId), 300);
+  });
+  return ui;
+}
+
+function postUi(m) {
+  try {
+    uiPort().postMessage(m);
+  } catch {
+    ui = null;
+    try {
+      uiPort().postMessage(m);
+    } catch {}
+  }
 }
 
 function detectAgents(refresh = false) {
@@ -124,7 +151,7 @@ async function init() {
   bindUI();
   renderModelButton();
   renderConversation();
-  refreshTab();
+  await viewTab();
   refreshBridge();
   checkPendingPrompt();
   $('input').focus();
@@ -139,10 +166,11 @@ function activeProfile() {
 
 async function refreshTab() {
   try {
-    // While a run is going, show the agent's working tab (it may differ from the tab the user is looking at).
-    let tab = running?.tabId ? await chrome.tabs.get(running.tabId).catch(() => null) : null;
+    // While the shown chat runs, show its working tab (it may differ from the tab the user is looking at).
+    let tab = viewRun.running && viewRun.tabId ? await chrome.tabs.get(viewRun.tabId).catch(() => null) : null;
     $('tabChip').classList.toggle('working', !!tab);
     $('tabChip').title = tab ? t('tab.working') : '';
+    if (!tab && Number.isInteger(viewTabId)) tab = await chrome.tabs.get(viewTabId).catch(() => null);
     if (!tab) [tab] = await chrome.tabs.query({ active: true, windowId });
     if (!tab) return;
     $('tabTitle').textContent = tab.title || tab.url || '';
@@ -150,23 +178,115 @@ async function refreshTab() {
     $('tabFavicon').onerror = () => ($('tabFavicon').src = 'icons/icon16.png');
   } catch {}
 }
-chrome.tabs.onActivated.addListener((i) => i.windowId === windowId && refreshTab());
-chrome.tabs.onUpdated.addListener((id, info, tab) => (id === running?.tabId || (tab.active && tab.windowId === windowId)) && (info.title || info.status === 'complete') && refreshTab());
+// Every tab has its own chat: switching tabs switches the chat shown.
+chrome.tabs.onActivated.addListener((i) => i.windowId === windowId && viewTab(i.tabId));
+chrome.tabs.onUpdated.addListener((id, info) => (id === viewTabId || id === viewRun.tabId) && (info.title || info.status === 'complete' || info.favIconUrl) && refreshTab());
 
-// Each run gets its own working tab (and tab group) so the user can keep browsing while it works.
-function newRunKey() {
-  return 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
-}
-async function workingTab() {
-  const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
-  return tab || null;
-}
-chrome.runtime.onMessage.addListener((msg) => {
-  if (msg?.type === 'run-tab' && running && msg.run === running.runId) {
-    running.tabId = msg.tabId;
+// Show the chat of `tabId` (default: the active tab of this window). Resolves when its state has arrived.
+async function viewTab(tabId) {
+  if (!Number.isInteger(tabId)) {
+    const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+    tabId = tab?.id;
+  }
+  if (!Number.isInteger(tabId)) return;
+  if (viewTabId !== tabId) {
+    if (Number.isInteger(viewTabId)) drafts.set(viewTabId, $('input').value);
+    viewTabId = tabId;
+    $('input').value = drafts.get(tabId) || '';
+    autoGrow();
     refreshTab();
   }
-});
+  const got = new Promise((resolve) => {
+    stateWaiter = resolve;
+    setTimeout(resolve, 3000);
+  });
+  postUi({ type: 'view', tabId });
+  return got;
+}
+
+function onRunner(m) {
+  switch (m.type) {
+    case 'state':
+      if (m.tabId !== viewTabId) return;
+      applyState(m);
+      stateWaiter?.();
+      stateWaiter = null;
+      return;
+    case 'append':
+      if (m.convId !== conv.id || m.from + m.messages.length <= conv.messages.length) return;
+      if (m.from !== conv.messages.length) return viewTab(viewTabId);
+      conv.messages.push(...m.messages);
+      appendRendered(m.messages);
+      return;
+    case 'live':
+      if (m.convId !== conv.id) return;
+      live = m.live;
+      renderLive();
+      return;
+    case 'tool':
+      if (m.convId !== conv.id) return;
+      live = live || { msg: null, results: {}, running: null, approval: null };
+      live.results = live.results || {};
+      if (m.result) {
+        live.results[m.id] = m.result;
+        if (live.running === m.id) live.running = null;
+      } else live.running = m.id;
+      renderToolStates();
+      return;
+    case 'status':
+      if (m.convId !== conv.id) return;
+      viewRun = { running: m.running, tabId: m.tabId };
+      setRunning(m.running);
+      if (!m.running) {
+        live = null;
+        renderLive();
+      }
+      refreshTab();
+      return;
+    case 'notice':
+      if (m.convId === conv.id) notice(m.notice);
+      return;
+    case 'tab-conv':
+      if (m.tabId === viewTabId && m.convId !== conv.id) viewTab(viewTabId);
+      return;
+    case 'reset':
+      viewTab(viewTabId);
+      return;
+    case 'runs':
+      renderOtherRuns(m.list);
+      return;
+  }
+}
+
+// Chats running in other tabs: one line each; "needs approval" stands out. Click to go to that tab.
+let otherRuns = [];
+function renderOtherRuns(list) {
+  if (list) otherRuns = list;
+  const box = $('otherRuns');
+  box.innerHTML = '';
+  const others = otherRuns.filter((r) => r.convId !== conv.id && Number.isInteger(r.tabId));
+  box.classList.toggle('hidden', !others.length);
+  for (const r of others) {
+    const b = el('button', 'other-run' + (r.approval ? ' needs' : ''));
+    b.innerHTML = `<span class="dot"></span><span class="t">${escapeHtml(t(r.approval ? 'runs.needs' : 'runs.working', { title: short(r.title || t('hist.untitled'), 50) }))}</span>`;
+    b.onclick = async () => {
+      const tab = await chrome.tabs.update(r.tabId, { active: true }).catch(() => null);
+      if (tab && tab.windowId !== windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    };
+    box.appendChild(b);
+  }
+}
+
+function applyState(st) {
+  conv = st.conv ? { ...st.conv, alwaysAllowed: new Set(st.conv.alwaysAllowed || []) } : newConversation();
+  viewRun = { running: st.running, tabId: st.runTabId };
+  live = st.live;
+  setRunning(st.running);
+  renderConversation();
+  for (const n of st.notices || []) notice(n);
+  renderOtherRuns(st.runs);
+  refreshTab();
+}
 
 // ------------------------------------------------------------------ bridge status
 
@@ -215,7 +335,7 @@ async function checkPendingPrompt() {
   const { pendingPrompt } = await chrome.storage.session.get('pendingPrompt');
   if (!pendingPrompt || pendingPrompt.windowId !== windowId || Date.now() - pendingPrompt.at > 30000) return;
   await chrome.storage.session.remove('pendingPrompt');
-  if (running) return;
+  if (viewRun.running) return;
   $('input').value = pendingPrompt.text;
   autoGrow();
   if (pendingPrompt.autoSend) send();
@@ -467,36 +587,157 @@ function renderAssistant(m, resultsById, container) {
   return turn;
 }
 
+function usageEl(m) {
+  const u = m.usage;
+  const key = u.name ? 'chat.usageLocal' : 'chat.usage';
+  return el('div', 'usage', escapeHtml(t(key, { name: u.name || '', input: (u.input || 0).toLocaleString(locale()), output: (u.output || 0).toLocaleString(locale()) })));
+}
+
+function renderMessage(m) {
+  if (m.role === 'user') return renderUser(m);
+  if (m.role !== 'assistant') return null;
+  const turn = renderAssistant(m, resultsById);
+  if (m.usage && (m.usage.input || m.usage.output)) turn.appendChild(usageEl(m));
+  return turn;
+}
+
 function renderConversation() {
   const box = $('messages');
   box.innerHTML = '';
-  if (!conv.messages.length) {
+  liveTurn = null;
+  approvalKey = null;
+  resultsById = new Map();
+  if (!conv.messages.length && !viewRun.running) {
     box.appendChild(renderEmpty());
     return;
   }
-  const results = new Map();
-  for (const m of conv.messages) if (m.role === 'tool') for (const r of m.results) results.set(r.id, r);
+  for (const m of conv.messages) if (m.role === 'tool') for (const r of m.results) resultsById.set(r.id, r);
   for (const m of conv.messages) {
-    if (m.role === 'user') box.appendChild(renderUser(m));
-    else if (m.role === 'assistant') box.appendChild(renderAssistant(m, results));
+    const node = renderMessage(m);
+    if (node) box.appendChild(node);
   }
+  renderLive();
   scrollBottom(true);
 }
 
-function notice(text, kind = '', retry = false) {
-  const n = el('div', 'notice ' + kind, escapeHtml(text));
-  if (retry) {
+// New messages of the shown chat (from the runner).
+function appendRendered(msgs) {
+  const box = $('messages');
+  box.querySelector(':scope > .empty')?.remove();
+  liveTurn?.remove();
+  liveTurn = null;
+  for (const m of msgs) {
+    if (m.role === 'tool') {
+      for (const r of m.results) {
+        resultsById.set(r.id, r);
+        const card = cardById(r.id);
+        if (card) fillToolBody(card, r);
+      }
+      continue;
+    }
+    const node = renderMessage(m);
+    if (node) box.appendChild(node);
+  }
+  renderLive();
+  scrollBottom(msgs.some((m) => m.role === 'user'));
+}
+
+function cardById(id) {
+  const cards = $('messages').querySelectorAll('.tool');
+  for (let i = cards.length - 1; i >= 0; i--) if (cards[i].dataset.id === id) return cards[i];
+  return null;
+}
+
+// The part of the running turn that is still streaming, plus tool progress and a pending approval.
+function renderLive() {
+  const box = $('messages');
+  const msg = viewRun.running ? live?.msg : null;
+  if (msg) {
+    if (!liveTurn || !liveTurn.isConnected) {
+      liveTurn = el('div', 'turn live');
+      box.appendChild(liveTurn);
+    }
+    renderAssistant(msg, new Map(Object.entries(live.results || {})), liveTurn);
+    if (!msg.content.length) liveTurn.appendChild(el('div', 'typing', '<i></i><i></i><i></i>'));
+    else {
+      const mds = liveTurn.querySelectorAll(':scope > .md');
+      if (mds.length) mds[mds.length - 1].classList.add('cursor');
+    }
+  } else if (liveTurn) {
+    liveTurn.remove();
+    liveTurn = null;
+  }
+  renderToolStates();
+  renderApproval(viewRun.running ? live?.approval : null);
+  scrollBottom();
+}
+
+function renderToolStates() {
+  if (!live) return;
+  for (const [id, r] of Object.entries(live.results || {})) {
+    const card = cardById(id);
+    if (card && !card.classList.contains('ok') && !card.classList.contains('err')) fillToolBody(card, r);
+  }
+  if (live.running) {
+    const card = cardById(live.running);
+    if (card && card.classList.contains('pending')) card.className = 'tool running' + (card.classList.contains('open') ? ' open' : '');
+  }
+}
+
+function renderApproval(a) {
+  if (!a) {
+    for (const c of document.querySelectorAll('.approval:not(.done)')) {
+      c.classList.add('done');
+      c.querySelector('.btns')?.remove();
+    }
+    approvalKey = null;
+    return;
+  }
+  if (approvalKey === a.key && document.querySelector('.approval:not(.done)')) return;
+  approvalKey = a.key;
+  const { call, preview } = a;
+  const [verb, sub] = toolLabel(call);
+  const card = el('div', 'approval');
+  const target = preview?.target?.name ? ` “${short(preview.target.name, 60)}”` : sub ? ` ${sub}` : '';
+  let extra = '';
+  if (call.name === 'type') extra = `<div class="where">${escapeHtml(t('appr.text', { text: short(call.input.text, 140) }))}</div>`;
+  if (call.name === 'javascript') extra = `<pre class="where">${escapeHtml(short(call.input.code, 400))}</pre>`;
+  card.innerHTML = `<div class="what">${escapeHtml(t('appr.wants', { verb, target }))}</div>${extra}<div class="where">${escapeHtml(preview?.host || preview?.url || '')}</div>`;
+  const btns = el('div', 'btns');
+  const convId = conv.id;
+  const mk = (label, cls, val) => {
+    const b = el('button', 'btn sm ' + cls, label);
+    b.onclick = () => {
+      card.classList.add('done');
+      btns.innerHTML = `<span class="muted small">${escapeHtml(val === 'deny' ? t('appr.denied') : t('appr.allowed'))}</span>`;
+      postUi({ type: 'approval', convId, key: a.key, decision: val });
+    };
+    return b;
+  };
+  btns.append(mk(escapeHtml(t('appr.allow')), 'primary', 'allow'), mk(escapeHtml(t('appr.always')), '', 'always'), mk(escapeHtml(t('appr.deny')), 'danger', 'deny'));
+  card.appendChild(btns);
+  const toolCardEl = cardById(call.id);
+  if (toolCardEl) toolCardEl.after(card);
+  else $('messages').appendChild(card);
+  scrollBottom(true);
+}
+
+function notice(n, kind = '', retry = false) {
+  if (typeof n === 'string') n = { text: n, kind, retry };
+  const box = el('div', 'notice ' + (n.kind || ''), escapeHtml(n.text));
+  if (n.retry) {
     const b = el('button', 'btn sm', escapeHtml(t('chat.retry')));
     b.onclick = () => {
-      n.remove();
-      startRun();
+      box.remove();
+      const profile = activeProfile();
+      postUi({ type: 'retry', convId: conv.id, tabId: viewTabId, windowId, profileId: profile?.id });
     };
-    n.appendChild(el('br'));
-    n.appendChild(b);
+    box.appendChild(el('br'));
+    box.appendChild(b);
   }
-  $('messages').appendChild(n);
+  $('messages').appendChild(box);
   scrollBottom(true);
-  return n;
+  return box;
 }
 
 // ------------------------------------------------------------------ composer
@@ -542,7 +783,7 @@ async function takeShot() {
 }
 
 async function send() {
-  if (running) return stop();
+  if (viewRun.running) return stop();
   const textVal = $('input').value.trim();
   if (!textVal && !pendingShot) return;
   const profile = activeProfile();
@@ -554,412 +795,18 @@ async function send() {
     openProfileEditor(profile);
     return;
   }
-  let tabInfo = '';
-  try {
-    const tab = await workingTab();
-    if (tab) tabInfo = `[Context: your working tab id ${tab.id} · "${tab.title || ''}" · ${tab.url || ''} · ${new Date().toLocaleString(locale())}]`;
-  } catch {}
-  const content = [];
-  if (tabInfo) content.push({ type: 'text', text: tabInfo, meta: true });
-  if (pendingShot) content.push(pendingShot);
-  if (textVal) content.push({ type: 'text', text: textVal });
-  if (!conv.messages.length) {
-    $('messages').innerHTML = '';
-    conv.title = short(textVal || t('chat.shotTitle'), 60);
-  }
-  const m = { role: 'user', content };
-  conv.messages.push(m);
-  $('messages').appendChild(renderUser(m));
+  if (!Number.isInteger(viewTabId)) await viewTab();
+  // The run itself happens in the service worker (lib/runner.js); it keeps going if the panel closes.
+  postUi({ type: 'send', tabId: viewTabId, windowId, convId: conv.id, text: textVal, image: pendingShot, profileId: profile.id });
   $('input').value = '';
+  drafts.delete(viewTabId);
   pendingShot = null;
   renderAttachments();
   autoGrow();
-  scrollBottom(true);
-  await saveConversation(conv);
-  startRun();
-}
-
-// Make the transcript valid again after an abort/error (every tool call needs a result).
-function repairConversation() {
-  const last = conv.messages[conv.messages.length - 1];
-  if (last?.role === 'assistant') {
-    const calls = last.content.filter((c) => c.type === 'tool_call');
-    if (calls.length) {
-      conv.messages.push({
-        role: 'tool',
-        results: calls.map((c) => ({ id: c.id, gid: c.gid, name: c.name, content: [{ type: 'text', text: 'Stopped by the user before this action ran.' }], isError: true })),
-      });
-    }
-  }
-}
-
-async function startRun() {
-  const profile = activeProfile();
-  if (!profile) return;
-  conv.profileId = profile.id;
-  if (isLocal(profile)) return startLocalRun(profile);
-  const controller = new AbortController();
-  const runId = newRunKey();
-  const startTab = await workingTab();
-  running = { controller, runId, tabId: startTab?.id };
-  setRunning(true);
-  const ctx = { windowId, run: runId };
-  try {
-    const b = await chrome.runtime.sendMessage({ type: 'run-begin', run: runId, tabId: startTab?.id, windowId });
-    if (b?.tabId) running.tabId = b.tabId;
-  } catch {}
-  refreshTab();
-  settings.permissionMode = $('modeSelect').value;
-
-  let turn = null;
-  let textEl = null;
-  let thinkEl = null;
-  let textBuf = '';
-  let thinkBuf = '';
-  let raf = 0;
-  let liveTools = null;
-  const liveCards = new Map();
-  const typing = el('div', 'typing', '<i></i><i></i><i></i>');
-
-  const flush = () => {
-    raf = 0;
-    if (textEl) {
-      textEl.innerHTML = renderMarkdown(textBuf);
-      textEl.classList.add('cursor');
-    }
-    if (thinkEl) thinkEl.querySelector('.md').textContent = thinkBuf;
-    scrollBottom();
-  };
-  const schedule = () => raf || (raf = requestAnimationFrame(flush));
-
-  const hooks = {
-    emit(ev) {
-      switch (ev.type) {
-        case 'assistant_start':
-          turn = el('div', 'turn');
-          turn.appendChild(typing);
-          $('messages').appendChild(turn);
-          textEl = thinkEl = null;
-          textBuf = thinkBuf = '';
-          liveTools = null;
-          liveCards.clear();
-          scrollBottom();
-          break;
-        case 'thinking':
-          typing.remove();
-          if (!thinkEl) {
-            thinkEl = el('details', 'thinking');
-            thinkEl.innerHTML = `<summary>${escapeHtml(t('chat.thinking'))}</summary><div class="md"></div>`;
-            turn.appendChild(thinkEl);
-          }
-          thinkBuf += ev.delta;
-          schedule();
-          break;
-        case 'text':
-          typing.remove();
-          if (!textEl) {
-            textEl = el('div', 'md');
-            turn.appendChild(textEl);
-            liveTools = null;
-          }
-          textBuf += ev.delta;
-          schedule();
-          break;
-        case 'tool_start': {
-          typing.remove();
-          if (!liveTools) {
-            liveTools = el('div', 'tools');
-            turn.appendChild(liveTools);
-          }
-          const card = toolCard({ id: ev.id, name: ev.name, input: {} }, null, 'pending');
-          liveCards.set(ev.id, card);
-          liveTools.appendChild(card);
-          textEl = null;
-          textBuf = '';
-          scrollBottom();
-          break;
-        }
-        case 'assistant_end': {
-          cancelAnimationFrame(raf);
-          raf = 0;
-          typing.remove();
-          renderAssistant(ev.message, new Map(), turn);
-          if (ev.usage && (ev.usage.input || ev.usage.output)) {
-            const u = el('div', 'usage', escapeHtml(t('chat.usage', { input: (ev.usage.input || 0).toLocaleString(locale()), output: (ev.usage.output || 0).toLocaleString(locale()) })));
-            turn.appendChild(u);
-          }
-          scrollBottom();
-          break;
-        }
-        case 'approval':
-          break;
-        case 'tool_running': {
-          const card = turn?.__cards?.get(ev.call.id);
-          if (card) card.className = 'tool running';
-          break;
-        }
-        case 'tool_result': {
-          const card = turn?.__cards?.get(ev.call.id);
-          if (card) fillToolBody(card, ev.result);
-          scrollBottom();
-          break;
-        }
-        case 'notice':
-          notice(ev.text);
-          break;
-      }
-    },
-    async preview(call) {
-      if (!['click', 'type', 'key', 'form_input', 'hover', 'navigate', 'javascript', 'tabs_close', 'tabs_create', 'tabs_switch'].includes(call.name)) return null;
-      try {
-        return await chrome.runtime.sendMessage({ type: 'describe', name: call.name, input: call.input, ctx });
-      } catch {
-        return null;
-      }
-    },
-    async approve(call, preview) {
-      chrome.runtime.sendMessage({ type: 'run-state', run: runId, state: 'approval' }).catch(() => {});
-      const d = await approvalCard(turn, call, preview);
-      chrome.runtime.sendMessage({ type: 'run-state', run: runId, state: 'running' }).catch(() => {});
-      return d;
-    },
-    execTool(call) {
-      return chrome.runtime.sendMessage({ type: 'tool', name: call.name, input: call.input, ctx });
-    },
-    save: () => saveConversation(conv),
-  };
-
-  try {
-    await runAgent({ profile, settings, conv, signal: controller.signal, hooks });
-  } catch (e) {
-    typing.remove();
-    textEl?.classList.remove('cursor');
-    repairConversation();
-    if (e?.name === 'AbortError') notice(t('chat.stopped'));
-    else notice(e?.message || String(e), 'err', true);
-  } finally {
-    if (textEl) textEl.classList.remove('cursor');
-    running = null;
-    pendingApproval = null;
-    setRunning(false);
-    chrome.runtime.sendMessage({ type: 'run-end', run: runId }).catch(() => {});
-    await saveConversation(conv);
-    refreshTab();
-  }
-}
-
-function approvalCard(turn, call, preview) {
-      return new Promise((resolve) => {
-        const [verb, sub] = toolLabel(call);
-        const card = el('div', 'approval');
-        const target = preview?.target?.name ? ` “${short(preview.target.name, 60)}”` : sub ? ` ${sub}` : '';
-        let extra = '';
-        if (call.name === 'type') extra = `<div class="where">${escapeHtml(t('appr.text', { text: short(call.input.text, 140) }))}</div>`;
-        if (call.name === 'javascript') extra = `<pre class="where">${escapeHtml(short(call.input.code, 400))}</pre>`;
-        card.innerHTML = `<div class="what">${escapeHtml(t('appr.wants', { verb, target }))}</div>${extra}<div class="where">${escapeHtml(preview?.host || preview?.url || '')}</div>`;
-        const btns = el('div', 'btns');
-        const mk = (label, cls, val) => {
-          const b = el('button', 'btn sm ' + cls, label);
-          b.onclick = () => {
-            card.classList.add('done');
-            btns.innerHTML = `<span class="muted small">${escapeHtml(val === 'deny' ? t('appr.denied') : t('appr.allowed'))}</span>`;
-            pendingApproval = null;
-            resolve(val);
-          };
-          return b;
-        };
-        btns.append(mk(escapeHtml(t('appr.allow')), 'primary', 'allow'), mk(escapeHtml(t('appr.always')), '', 'always'), mk(escapeHtml(t('appr.deny')), 'danger', 'deny'));
-        card.appendChild(btns);
-        const toolCardEl = turn?.__cards?.get(call.id);
-        if (toolCardEl) toolCardEl.after(card);
-        else (turn || $('messages')).appendChild(card);
-        scrollBottom(true);
-        pendingApproval = () => resolve('deny');
-      });
-}
-
-// ------------------------------------------------------------------ local AI mode (CLI agents through the broker)
-
-function lastUserText() {
-  for (let i = conv.messages.length - 1; i >= 0; i--) {
-    const m = conv.messages[i];
-    if (m.role === 'user') return m.content.filter((c) => c.type === 'text').map((c) => c.text).join('\n');
-  }
-  return '';
-}
-
-function transcriptForContext(limit = 12) {
-  const out = [];
-  for (const m of conv.messages.slice(0, -1)) {
-    if (m.role !== 'user' && m.role !== 'assistant') continue;
-    const t = (m.content || []).filter((c) => c.type === 'text' && !c.meta).map((c) => c.text).join('\n');
-    if (t) out.push({ role: m.role, text: t.slice(0, 4000) });
-  }
-  return out.slice(-limit);
-}
-
-async function startLocalRun(profile) {
-  const runId = newRunKey();
-  const controller = new AbortController();
-  const startTab = await workingTab();
-  running = { controller, runId, tabId: startTab?.id };
-  setRunning(true);
-  refreshTab();
-  settings.permissionMode = $('modeSelect').value;
-  if (!(conv.alwaysAllowed instanceof Set)) conv.alwaysAllowed = new Set(conv.alwaysAllowed || []);
-
-  const lastUser = conv.messages[conv.messages.length - 1];
-  if (lastUser?.content?.some((c) => c.type === 'image')) notice(t('chat.localNoImage'));
-
-  const same = !!conv.local && conv.local.agent === profile.agent && conv.local.model === profile.model && !!conv.local.sessionId;
-  const history = transcriptForContext();
-  let prompt = lastUserText();
-  if (!same && history.length) {
-    prompt = 'Conversation so far (for context):\n' + history.map((h) => `${h.role === 'user' ? 'User' : 'Assistant'}: ${h.text}`).join('\n\n') + '\n\n---\nNew message:\n' + prompt;
-  }
-
-  const msg = { role: 'assistant', content: [], model: profileTitle(profile), local: true };
-  const results = { role: 'tool', results: [], local: true };
-  const resultsById = new Map();
-  const turn = el('div', 'turn');
-  const typing = el('div', 'typing', '<i></i><i></i><i></i>');
-  turn.appendChild(typing);
-  $('messages').appendChild(turn);
-  scrollBottom(true);
-
-  let raf = 0;
-  const paint = () => {
-    raf = 0;
-    renderAssistant(msg, resultsById, turn);
-    const mds = turn.querySelectorAll(':scope > .md');
-    if (mds.length) mds[mds.length - 1].classList.add('cursor');
-    if (!msg.content.length) turn.appendChild(typing);
-    scrollBottom();
-  };
-  const schedule = () => raf || (raf = requestAnimationFrame(paint));
-  const lastBlock = () => msg.content[msg.content.length - 1];
-  let breakText = false;
-
-  const done = await new Promise((resolve) => {
-    const onMsg = async (m) => {
-      if (m.runId && m.runId !== runId) return;
-      if (m.type === 'approve') {
-        const d = await approvalCard(turn, m.call, m.preview);
-        if (d === 'always') conv.alwaysAllowed.add(m.call.name);
-        try {
-          localPort().postMessage({ type: 'approval', key: m.key, decision: d });
-        } catch {}
-        return;
-      }
-      if (m.type !== 'event') return;
-      const ev = m.event;
-      switch (ev.kind) {
-        case 'session':
-          conv.local = { agent: profile.agent, model: profile.model, sessionId: ev.id };
-          break;
-        case 'text': {
-          const b = lastBlock();
-          if (b?.type === 'text' && !breakText) b.text += ev.delta;
-          else msg.content.push({ type: 'text', text: ev.delta });
-          breakText = false;
-          schedule();
-          break;
-        }
-        case 'thinking': {
-          const b = lastBlock();
-          if (b?.type === 'thinking') b.text += ev.delta;
-          else msg.content.push({ type: 'thinking', text: ev.delta });
-          schedule();
-          break;
-        }
-        case 'turn_end':
-          breakText = true;
-          break;
-        case 'tool_start':
-        case 'tool': {
-          let c = msg.content.find((x) => x.type === 'tool_call' && x.id === ev.id);
-          if (!c) msg.content.push((c = { type: 'tool_call', id: ev.id, name: ev.name, input: {} }));
-          if (ev.input) c.input = ev.input;
-          schedule();
-          break;
-        }
-        case 'tool_result': {
-          const r = { id: ev.id, name: msg.content.find((x) => x.id === ev.id)?.name || '', content: [{ type: 'text', text: ev.text || '' }], isError: !!ev.isError };
-          resultsById.set(ev.id, r);
-          results.results.push(r);
-          schedule();
-          break;
-        }
-        case 'done':
-          portHandlers.delete(onMsg);
-          resolve(ev);
-          break;
-      }
-    };
-    portHandlers.add(onMsg);
-    controller.signal.addEventListener('abort', () => {
-      try {
-        localPort().postMessage({ type: 'stop', runId });
-      } catch {}
-      setTimeout(() => {
-        if (portHandlers.has(onMsg)) {
-          portHandlers.delete(onMsg);
-          resolve({ kind: 'done', error: t('chat.stopped'), stopped: true });
-        }
-      }, 4000);
-    });
-    try {
-      localPort().postMessage({
-        type: 'run',
-        runId,
-        agent: profile.agent,
-        model: profile.model,
-        prompt,
-        sessionId: same ? conv.local.sessionId : null,
-        system: settings.customInstructions || '',
-        history,
-        mode: settings.permissionMode,
-        alwaysAllowed: [...conv.alwaysAllowed],
-        windowId,
-        tabId: startTab?.id,
-      });
-    } catch (e) {
-      portHandlers.delete(onMsg);
-      resolve({ kind: 'done', error: e.message });
-    }
-  });
-
-  cancelAnimationFrame(raf);
-  typing.remove();
-  // Tool calls without a result (stopped mid-way) get one so the transcript stays consistent.
-  for (const c of msg.content) {
-    if (c.type === 'tool_call' && !resultsById.has(c.id)) {
-      const r = { id: c.id, name: c.name, content: [{ type: 'text', text: 'Not completed.' }], isError: true };
-      resultsById.set(c.id, r);
-      results.results.push(r);
-    }
-  }
-  if (msg.content.length) {
-    conv.messages.push(msg);
-    if (results.results.length) conv.messages.push(results);
-  }
-  renderAssistant(msg, resultsById, turn);
-  if (done.usage && (done.usage.input || done.usage.output)) {
-    turn.appendChild(el('div', 'usage', escapeHtml(t('chat.usageLocal', { name: profile.name, input: (done.usage.input || 0).toLocaleString(locale()), output: (done.usage.output || 0).toLocaleString(locale()) }))));
-  }
-  const stopped = done.stopped || controller.signal.aborted;
-  if (done.error) notice(stopped ? t('chat.stopped') : done.error, stopped ? '' : 'err', !stopped);
-  running = null;
-  pendingApproval = null;
-  setRunning(false);
-  await saveConversation(conv);
-  refreshTab();
 }
 
 function stop() {
-  if (!running) return;
-  if (pendingApproval) pendingApproval();
-  running.controller.abort();
+  if (viewRun.running) postUi({ type: 'stop', convId: conv.id });
 }
 
 // ------------------------------------------------------------------ history
@@ -997,18 +844,15 @@ async function renderHistory(q) {
     del.onclick = async (e) => {
       e.stopPropagation();
       await deleteConversation(c.id);
-      if (c.id === conv.id) newChat();
+      postUi({ type: 'deleted', convId: c.id });
+      if (c.id === conv.id) viewTab(viewTabId);
       renderHistory($('historySearch').value);
     };
     row.appendChild(del);
     row.onclick = async () => {
-      if (running) stop();
-      const loaded = await loadConversation(c.id);
-      if (loaded) {
-        conv = loaded;
-        if (conv.profileId && conv.profileId !== settings.activeProfileId && settings.profiles.some((x) => x.id === conv.profileId)) await selectProfile(conv.profileId);
-        renderConversation();
-      }
+      // Opening a chat shows it in this tab (a running chat keeps running).
+      if (c.profileId && c.profileId !== settings.activeProfileId && settings.profiles.some((x) => x.id === c.profileId)) await selectProfile(c.profileId);
+      postUi({ type: 'open-conv', tabId: viewTabId, convId: c.id });
       $('historyPanel').classList.add('hidden');
     };
     list.appendChild(row);
@@ -1037,11 +881,15 @@ async function exportAll() {
 }
 
 function newChat() {
-  if (running) stop();
+  postUi({ type: 'new-chat', tabId: viewTabId });
   conv = newConversation();
+  viewRun = { running: false, tabId: null };
+  live = null;
+  setRunning(false);
   pendingShot = null;
   renderAttachments();
   renderConversation();
+  refreshTab();
   $('input').focus();
 }
 
@@ -1322,7 +1170,7 @@ function relocalize() {
   applyI18n();
   renderPresetOptions();
   renderModelButton();
-  setRunning(!!running);
+  setRunning(viewRun.running);
   if (!conv.messages.length) renderConversation();
   if (!$('settingsPanel').classList.contains('hidden')) {
     renderDefaultProfileSelect();
@@ -1345,7 +1193,7 @@ function bindUI() {
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
-      if (running) stop();
+      if (viewRun.running) stop();
       else document.querySelectorAll('.drawer:not(.hidden), .sheet:not(.hidden), .menu:not(.hidden)').forEach((x) => x.classList.add('hidden'));
     }
   });
@@ -1386,7 +1234,7 @@ function bindUI() {
     await saveSettings(settings);
     relocalize();
   });
-  for (const id of ['setMode', 'setMaxSteps', 'setInstructions', 'mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setDefaultProfile', 'setShowCursor', 'setHumanPace']) {
+  for (const id of ['setMode', 'setMaxSteps', 'setInstructions', 'mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setDefaultProfile', 'setShowCursor', 'setHumanPace', 'setWorkInBackground', 'setGroupTabs']) {
     $(id).addEventListener('change', saveGeneral);
   }
   $('addProfileBtn').onclick = () => openProfileEditor(newProfile($('addPreset').value), true);
@@ -1411,6 +1259,7 @@ function bindUI() {
     if (!confirm(t('set.clearConfirm'))) return;
     const items = await listConversations();
     await chrome.storage.local.remove(['convIndex', ...items.map((c) => 'conv:' + c.id)]);
+    postUi({ type: 'cleared' });
     newChat();
   };
 }
