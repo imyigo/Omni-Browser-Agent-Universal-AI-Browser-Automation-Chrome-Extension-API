@@ -646,14 +646,31 @@ function enrichedPath() {
   return [...new Set(parts)].join(path.delimiter);
 }
 
+function copyRuntimeToConfigDir() {
+  const dstRoot = path.join(CONFIG_DIR, 'runtime');
+  const srcRoot = path.resolve(__dirname, '..');
+  const files = [
+    ['mcp', 'server.js'],
+    ['mcp', 'ws-server.js'],
+    ['mcp', 'local-agents.js'],
+    ['extension', 'package.json'],
+    ['extension', 'lib', 'tool-defs.js'],
+  ];
+  for (const parts of files) {
+    const src = path.join(srcRoot, ...parts);
+    const dst = path.join(dstRoot, ...parts);
+    if (!fs.existsSync(src)) continue;
+    fs.mkdirSync(path.dirname(dst), { recursive: true });
+    fs.copyFileSync(src, dst);
+  }
+  return path.join(dstRoot, 'mcp', 'server.js');
+}
+
 function brokerLaunchArgs() {
   const selfPath = path.resolve(__filename);
-  const inNpxCache = /[/\\]_npx[/\\]/.test(selfPath);
-  if (inNpxCache) {
-    const npxBin = path.join(path.dirname(process.execPath), process.platform === 'win32' ? 'npx.cmd' : 'npx');
-    if (fs.existsSync(npxBin)) return [npxBin, '-y', 'omni-browser-agent', 'broker'];
-  }
-  return [process.execPath, selfPath, 'broker'];
+  const inTempCache = /[/\\](_npx|npm-cache|npx)[/\\]/i.test(selfPath);
+  const targetServer = inTempCache ? copyRuntimeToConfigDir() : selfPath;
+  return [process.execPath, targetServer, 'broker'];
 }
 
 function installService(extId) {

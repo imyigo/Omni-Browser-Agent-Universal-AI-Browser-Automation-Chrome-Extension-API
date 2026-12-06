@@ -7,8 +7,10 @@ export function detectOS() {
   return 'linux';
 }
 
+const PKG_SPEC = 'github:imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API';
+
 export function installCommand(extId = chrome.runtime.id) {
-  return `npx -y omni-browser-agent install ${extId}`;
+  return `npx -y ${PKG_SPEC} install ${extId}`;
 }
 
 export function installerFile(extId = chrome.runtime.id, os = detectOS()) {

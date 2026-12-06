@@ -213,6 +213,19 @@ async function sendHello(sock) {
   );
 }
 
+function healthUrlFor(wsUrl) {
+  try {
+    const u = new URL(wsUrl);
+    if (u.protocol !== 'ws:' && u.protocol !== 'wss:') return null;
+    u.protocol = u.protocol === 'wss:' ? 'https:' : 'http:';
+    u.pathname = '/health';
+    u.search = '';
+    return u.toString();
+  } catch {
+    return null;
+  }
+}
+
 async function connectBridge() {
   clearTimeout(retryTimer);
   const s = await loadSettings();
@@ -232,6 +245,18 @@ async function connectBridge() {
   if (ws && (ws.readyState === WebSocket.OPEN || ws.readyState === WebSocket.CONNECTING) && target === currentUrl) return;
   closeSocket();
   currentUrl = target;
+  // Probe /health before opening a WebSocket so Chrome's chrome://extensions Errors list stays clean when the bridge is not running.
+  const healthUrl = healthUrlFor(target);
+  if (healthUrl) {
+    const ok = await probeJson(healthUrl, 1200);
+    if (!ok) {
+      state = 'error';
+      lastError = 'unreachable';
+      broadcast();
+      retryDelay = Math.min(Math.round(retryDelay * 1.5), MAX_RETRY_MS);
+      return reconnectSoon(retryDelay);
+    }
+  }
   state = 'connecting';
   broadcast();
   let sock;
