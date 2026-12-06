@@ -1,5 +1,5 @@
 import { TOOL_DEFS } from './lib/tool-defs.js';
-import { executeTool, describeTarget, beginRun, endRun, setRunState, runInfo, touchMcpRun } from './lib/tools.js';
+import { executeTool, describeTarget, beginRun, endRun, setRunState, runInfo, touchMcpRun, ensurePanelGroup } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
 import { t, setLang } from './lib/i18n.js';
@@ -40,8 +40,12 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return true;
   }
   // Side panel runs: bind the chat to its working tab (tab group), so the user can keep using other tabs.
+  if (msg.type === 'panel-group') {
+    ensurePanelGroup({ tabId: msg.tabId, windowId: msg.windowId, title: msg.title }).then(sendResponse, () => sendResponse(null));
+    return true;
+  }
   if (msg.type === 'run-begin') {
-    beginRun(msg.run, { tabId: msg.tabId, windowId: msg.windowId }).then(sendResponse, () => sendResponse(null));
+    beginRun(msg.run, { tabId: msg.tabId, windowId: msg.windowId, title: msg.title }).then(sendResponse, () => sendResponse(null));
     return true;
   }
   if (msg.type === 'run-end') {
@@ -333,7 +337,7 @@ chrome.runtime.onConnect.addListener((port) => {
       }
       localRuns.set(msg.runId, { port, mode: msg.mode || 'risky', alwaysAllowed: new Set(msg.alwaysAllowed || []), windowId: msg.windowId, approvals: new Map() });
       mine.add(msg.runId);
-      await beginRun(msg.runId, { tabId: msg.tabId, windowId: msg.windowId }).catch(() => {});
+      await beginRun(msg.runId, { tabId: msg.tabId, windowId: msg.windowId, title: msg.title }).catch(() => {});
       ws.send(JSON.stringify({ type: 'agent-run', runId: msg.runId, agent: msg.agent, model: msg.model, prompt: msg.prompt, sessionId: msg.sessionId, system: msg.system, history: msg.history }));
     } else if (msg.type === 'stop') {
       const run = localRuns.get(msg.runId);

@@ -119,6 +119,7 @@ async function init() {
   applyI18n();
   const win = await chrome.windows.getCurrent();
   windowId = win.id;
+  syncPanelGroup(conv.title || '');
   $('version').textContent = 'v' + chrome.runtime.getManifest().version + ' · ' + chrome.runtime.id;
   $('modeSelect').value = settings.permissionMode;
   bindUI();
@@ -156,6 +157,9 @@ chrome.tabs.onUpdated.addListener((id, info, tab) => (id === running?.tabId || (
 // Each run gets its own working tab (and tab group) so the user can keep browsing while it works.
 function newRunKey() {
   return 'r_' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6);
+}
+function syncPanelGroup(title = '') {
+  chrome.runtime.sendMessage({ type: 'panel-group', windowId, title }).catch(() => {});
 }
 async function workingTab() {
   const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
@@ -576,7 +580,7 @@ async function send() {
   autoGrow();
   scrollBottom(true);
   await saveConversation(conv);
-  startRun();
+  startRun(textVal || conv.title || t('chat.shotTitle'));
 }
 
 // Make the transcript valid again after an abort/error (every tool call needs a result).
@@ -593,11 +597,12 @@ function repairConversation() {
   }
 }
 
-async function startRun() {
+async function startRun(taskTitle = '') {
   const profile = activeProfile();
   if (!profile) return;
+  const runTitle = taskTitle || conv.title || '';
   conv.profileId = profile.id;
-  if (isLocal(profile)) return startLocalRun(profile);
+  if (isLocal(profile)) return startLocalRun(profile, runTitle);
   const controller = new AbortController();
   const runId = newRunKey();
   const startTab = await workingTab();
@@ -605,7 +610,7 @@ async function startRun() {
   setRunning(true);
   const ctx = { windowId, run: runId };
   try {
-    const b = await chrome.runtime.sendMessage({ type: 'run-begin', run: runId, tabId: startTab?.id, windowId });
+    const b = await chrome.runtime.sendMessage({ type: 'run-begin', run: runId, tabId: startTab?.id, windowId, title: runTitle });
     if (b?.tabId) running.tabId = b.tabId;
   } catch {}
   refreshTab();
@@ -798,7 +803,7 @@ function transcriptForContext(limit = 12) {
   return out.slice(-limit);
 }
 
-async function startLocalRun(profile) {
+async function startLocalRun(profile, taskTitle = '') {
   const runId = newRunKey();
   const controller = new AbortController();
   const startTab = await workingTab();
@@ -922,6 +927,7 @@ async function startLocalRun(profile) {
         alwaysAllowed: [...conv.alwaysAllowed],
         windowId,
         tabId: startTab?.id,
+        title: taskTitle || conv.title || '',
       });
     } catch (e) {
       portHandlers.delete(onMsg);
@@ -1008,6 +1014,7 @@ async function renderHistory(q) {
         conv = loaded;
         if (conv.profileId && conv.profileId !== settings.activeProfileId && settings.profiles.some((x) => x.id === conv.profileId)) await selectProfile(conv.profileId);
         renderConversation();
+        syncPanelGroup(conv.title || '');
       }
       $('historyPanel').classList.add('hidden');
     };
@@ -1042,6 +1049,7 @@ function newChat() {
   pendingShot = null;
   renderAttachments();
   renderConversation();
+  syncPanelGroup('');
   $('input').focus();
 }
 

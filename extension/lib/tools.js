@@ -47,16 +47,24 @@ async function workspacePrefs() {
   return wsPref;
 }
 
+function cleanGroupTitle(title, max = 26) {
+  const s = String(title || '').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  return s.length > max ? s.slice(0, max - 1).trimEnd() + '…' : s;
+}
+
 const GROUP_LOOK = {
-  running: () => ({ title: t('group.running'), color: 'orange' }),
-  approval: () => ({ title: t('group.approval'), color: 'yellow' }),
-  done: () => ({ title: t('group.done'), color: 'green' }),
+  idle: (title) => ({ title: title || t('group.idle'), color: 'orange' }),
+  running: (title) => ({ title: title || t('group.running'), color: 'orange' }),
+  approval: (title) => ({ title: title ? `${title} ?` : t('group.approval'), color: 'yellow' }),
+  done: (title) => ({ title: title ? `${title} ✓` : t('group.done'), color: 'green' }),
 };
 
 async function paintGroup(r) {
   if (r.groupId == null || !r.ownGroup || !chrome.tabGroups) return;
   try {
-    await chrome.tabGroups.update(r.groupId, GROUP_LOOK[r.state || 'running']());
+    const look = GROUP_LOOK[r.state || 'running'] || GROUP_LOOK.running;
+    await chrome.tabGroups.update(r.groupId, look(r.title || ''));
   } catch {
     r.groupId = null;
   }
@@ -107,13 +115,36 @@ async function activeTabOf(windowId) {
   return tab || null;
 }
 
+// Immediately show the active tab in an "Omni" tab group when the user opens the panel (or switches chats).
+export async function ensurePanelGroup({ tabId, windowId, title = '' } = {}) {
+  await loadRuns();
+  if (!chrome.tabGroups || !(await workspacePrefs()).group) return null;
+  const tab = Number.isInteger(tabId)
+    ? await chrome.tabs.get(tabId).catch(() => null)
+    : await activeTabOf(windowId);
+  if (!tab) return null;
+  const r = { tabId: tab.id, groupId: null, ownGroup: false, state: 'idle', title: cleanGroupTitle(title) };
+  await joinGroup(r, tab.id);
+  await paintGroup(r);
+  saveRuns();
+  return { tabId: r.tabId, groupId: r.groupId };
+}
+
 // Start a run bound to `tabId` (or the active tab of `windowId`).
-export async function beginRun(key, { tabId, windowId, mcp = false } = {}) {
+export async function beginRun(key, { tabId, windowId, mcp = false, title = '' } = {}) {
   await loadRuns();
   if (!Number.isInteger(tabId)) tabId = (await activeTabOf(windowId))?.id;
   if (!Number.isInteger(tabId)) return null;
   const prev = runs.get(key);
-  const r = { tabId, groupId: prev?.groupId ?? null, ownGroup: prev?.ownGroup ?? false, state: 'running', lastUsed: Date.now(), mcp };
+  const r = {
+    tabId,
+    groupId: prev?.groupId ?? null,
+    ownGroup: prev?.ownGroup ?? false,
+    state: 'running',
+    title: cleanGroupTitle(title) || prev?.title || '',
+    lastUsed: Date.now(),
+    mcp,
+  };
   runs.set(key, r);
   await joinGroup(r);
   await paintGroup(r);
