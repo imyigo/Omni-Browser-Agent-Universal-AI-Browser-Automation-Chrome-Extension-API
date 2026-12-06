@@ -299,6 +299,8 @@ async function connectBridge() {
     } else if (msg.type === 'agents') {
       agents = msg.agents || [];
       broadcast();
+    } else if (msg.type === 'mcp-configured') {
+      chrome.runtime.sendMessage({ type: 'mcp-configured', ...msg }).catch(() => {});
     } else if (msg.type === 'agent-event') {
       const run = localRuns.get(msg.runId);
       if (run) {
@@ -436,6 +438,8 @@ chrome.runtime.onConnect.addListener((port) => {
     } else if (msg.type === 'detect') {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agents-detect', refresh: !!msg.refresh }));
       else port.postMessage({ type: 'detect-failed' });
+    } else if (msg.type === 'configure-mcp') {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'configure-mcp', appId: msg.appId, remove: !!msg.remove }));
     }
   });
   port.onDisconnect.addListener(() => {

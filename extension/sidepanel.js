@@ -185,13 +185,39 @@ chrome.runtime.onMessage.addListener((msg) => {
 
 // ------------------------------------------------------------------ bridge status
 
+function pickReadyAgent() {
+  const all = [...(lastBridge?.agents || []), ...directLocalAgents];
+  const localOk = all.find((a) => a.mode === 'local' && a.loggedIn !== false);
+  if (localOk) return localOk;
+  const apiLocal = all.find((a) => a.mode === 'api-local' && a.models?.length);
+  if (apiLocal) return apiLocal;
+  return all.find((a) => a.mode === 'local' || a.mode === 'api-local') || null;
+}
+
+async function autoActivateDetected() {
+  if (!settings || settings.profiles.length) return false;
+  const best = pickReadyAgent();
+  if (!best) return false;
+  await addDetected(best, true);
+  renderModelButton();
+  renderProfiles();
+  renderDefaultProfileSelect();
+  renderAgentList();
+  if (!conv.messages.length) renderConversation();
+  return true;
+}
+
 function applyBridge(st) {
   const hadAgents = !!lastBridge?.agents;
   lastBridge = st;
   if (st?.state === 'on' && !st.agents && !hadAgents) detectAgents(false);
   renderBrowserList();
   renderAgentList();
-  if (settings && !settings.profiles.length && !conv.messages.length && st?.agents) renderConversation();
+  if (settings && !settings.profiles.length && st?.agents?.length) {
+    autoActivateDetected();
+  } else if (settings && !settings.profiles.length && !conv.messages.length && st?.agents) {
+    renderConversation();
+  }
   const dot = $('bridgeDot');
   dot.className = 'bridge-dot ' + (st?.state || 'off');
   const labels = { off: t('bridge.off'), connecting: t('bridge.connecting'), on: t('bridge.on'), error: t('bridge.error', { error: bridgeError(st) }) };
@@ -560,9 +586,14 @@ async function send() {
   if (running) return stop();
   const textVal = $('input').value.trim();
   if (!textVal && !pendingShot) return;
-  const profile = activeProfile();
+  let profile = activeProfile();
   if (!profile) {
-    openSettings();
+    await autoActivateDetected();
+    profile = activeProfile();
+  }
+  if (!profile) {
+    notice(t('chat.needModel'), 'err', false);
+    if (!conv.messages.length) renderConversation();
     return;
   }
   if (!profile.model && !isLocal(profile)) {
@@ -1117,13 +1148,18 @@ function renderAgentRow(box, a) {
   row.innerHTML = `<div class="meta"><b>${escapeHtml(a.name)}</b><small>${escapeHtml([a.version, a.noteKey ? t(a.noteKey, { id: a.id }) : a.note].filter(Boolean).join(' · '))}</small></div>${tag}`;
   const btn = el('button', 'btn sm');
   if (a.mode === 'mcp') {
-    btn.textContent = t('set.mcpConfig');
-    btn.title = t('set.mcpConfigTitle');
+    const connected = !!a.configured;
+    btn.className = connected ? 'btn sm' : 'btn primary sm';
+    btn.textContent = connected ? t('set.mcpConnected') : t('set.mcpConfig');
+    btn.title = connected ? t('set.mcpDisconnectTitle') : t('set.mcpConfigTitle');
     btn.onclick = () => {
-      const cfg = { mcpServers: { 'omni-browser': { command: 'node', args: [mcpServerPath()] } } };
-      navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
-      btn.textContent = t('set.copied');
-      setTimeout(() => (btn.textContent = t('set.mcpConfig')), 1500);
+      btn.disabled = true;
+      btn.textContent = '…';
+      try {
+        localPort().postMessage({ type: 'configure-mcp', appId: a.id, remove: connected });
+      } catch {
+        btn.disabled = false;
+      }
     };
   } else {
     const has =

@@ -253,6 +253,74 @@ const CLI_AGENTS = {
   },
 };
 
+function mcpConfigPath(id) {
+  const appdata = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
+  if (id === 'claude-desktop') {
+    if (IS_WIN) return path.join(appdata, 'Claude', 'claude_desktop_config.json');
+    if (process.platform === 'darwin') return path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude_desktop_config.json');
+    return path.join(HOME, '.config', 'Claude', 'claude_desktop_config.json');
+  }
+  if (id === 'cursor') return path.join(HOME, '.cursor', 'mcp.json');
+  if (id === 'antigravity') return path.join(HOME, '.gemini', 'antigravity', 'mcp_config.json');
+  if (id === 'windsurf') return path.join(HOME, '.codeium', 'windsurf', 'mcp_config.json');
+  if (id === 'vscode') {
+    if (IS_WIN) return path.join(appdata, 'Code', 'User', 'mcp.json');
+    if (process.platform === 'darwin') return path.join(HOME, 'Library', 'Application Support', 'Code', 'User', 'mcp.json');
+    return path.join(HOME, '.config', 'Code', 'User', 'mcp.json');
+  }
+  return null;
+}
+
+function mcpKeyFor(id) {
+  return id === 'vscode' ? 'servers' : 'mcpServers';
+}
+
+function isMcpConfigured(id) {
+  const cfgPath = mcpConfigPath(id);
+  if (!cfgPath || !exists(cfgPath)) return false;
+  try {
+    const j = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+    const root = j?.[mcpKeyFor(id)] || j?.mcpServers;
+    return !!(root && root['omni-browser']);
+  } catch {
+    return false;
+  }
+}
+
+function configureMcpApp(id, remove = false) {
+  const cfgPath = mcpConfigPath(id);
+  if (!cfgPath) return { ok: false, error: `Unknown app: ${id}` };
+  let data = {};
+  if (exists(cfgPath)) {
+    const raw = fs.readFileSync(cfgPath, 'utf8').trim();
+    if (raw) {
+      try {
+        data = JSON.parse(raw);
+      } catch (e) {
+        return { ok: false, error: `Invalid JSON in ${cfgPath}: ${e.message}` };
+      }
+    }
+    try {
+      fs.copyFileSync(cfgPath, cfgPath + '.omni-bak');
+    } catch {}
+  }
+  const key = mcpKeyFor(id);
+  if (!data || typeof data !== 'object' || Array.isArray(data)) data = {};
+  if (!data[key] || typeof data[key] !== 'object') data[key] = {};
+  if (remove) {
+    delete data[key]['omni-browser'];
+  } else {
+    data[key]['omni-browser'] = {
+      command: process.execPath,
+      args: [SERVER_JS],
+    };
+  }
+  fs.mkdirSync(path.dirname(cfgPath), { recursive: true });
+  fs.writeFileSync(cfgPath, JSON.stringify(data, null, 2) + '\n', 'utf8');
+  detectCache = null;
+  return { ok: true, id, path: cfgPath, configured: !remove };
+}
+
 // Apps that can't be driven headless but can connect through MCP themselves.
 function mcpApps() {
   const lad = process.env.LOCALAPPDATA || '';
@@ -272,7 +340,19 @@ function mcpApps() {
         return false;
       }
     });
-    if (hit) out.push({ id, name, mode: 'mcp', path: hit, note: 'Uses this browser once omni-browser is added to its MCP settings.', noteKey: 'note.mcpApp' });
+    if (hit) {
+      const configured = isMcpConfigured(id);
+      out.push({
+        id,
+        name,
+        mode: 'mcp',
+        path: hit,
+        configured,
+        configPath: mcpConfigPath(id),
+        note: configured ? 'Connected via MCP (restart app if just added).' : 'Click Connect to add omni-browser automatically.',
+        noteKey: configured ? 'note.mcpConnected' : 'note.mcpApp',
+      });
+    }
   }
   return out;
 }
@@ -511,4 +591,4 @@ function loginCommand(agent) {
   return { bin, args, env: cleanEnv() };
 }
 
-module.exports = { detectAgents, runLocalAgent, loginCommand, CLI_AGENTS };
+module.exports = { detectAgents, runLocalAgent, loginCommand, configureMcpApp, CLI_AGENTS };
