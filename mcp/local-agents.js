@@ -54,7 +54,43 @@ function semverDirs(dir) {
   }
 }
 
-// Claude Code ships inside the Claude desktop app on Windows: %LOCALAPPDATA%\Claude-Data\<pkg>\claude-code\<ver>\<hash>\claude.exe
+// Extra user/package-manager bin directories to check even when PATH is minimal (e.g. LaunchAgent / non-login shell).
+function extraBinDirs() {
+  const dirs = [];
+  if (IS_WIN) {
+    const appdata = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
+    const lad = process.env.LOCALAPPDATA || path.join(HOME, 'AppData', 'Local');
+    dirs.push(
+      path.join(appdata, 'npm'),
+      path.join(HOME, '.local', 'bin'),
+      path.join(HOME, '.bun', 'bin'),
+      path.join(HOME, '.volta', 'bin'),
+      path.join(lad, 'pnpm'),
+    );
+  } else {
+    dirs.push(
+      path.join(HOME, '.local', 'bin'),
+      path.join(HOME, '.npm-global', 'bin'),
+      path.join(HOME, '.bun', 'bin'),
+      path.join(HOME, '.volta', 'bin'),
+      path.join(HOME, '.pnpm'),
+      path.join(HOME, 'Library', 'pnpm'),
+      path.join(HOME, '.proto', 'shims'),
+      '/opt/homebrew/bin',
+      '/usr/local/bin',
+    );
+    // nvm installations on macOS / Linux
+    const nvmRoot = path.join(HOME, '.nvm', 'versions', 'node');
+    for (const ver of semverDirs(nvmRoot)) {
+      dirs.push(path.join(nvmRoot, ver, 'bin'));
+    }
+  }
+  return dirs;
+}
+
+// Claude Code ships inside the Claude desktop app:
+// - Windows: %LOCALAPPDATA%\Claude-Data\<pkg>\claude-code\<ver>\<hash>\claude.exe
+// - macOS:   ~/Library/Application Support/Claude/claude-code/<ver>/<hash>/claude.app/Contents/MacOS/claude (or .../claude)
 function findBundledClaude() {
   const roots = [];
   if (IS_WIN) {
@@ -63,16 +99,26 @@ function findBundledClaude() {
       for (const pkg of fs.readdirSync(path.join(lad, 'Claude-Data'))) roots.push(path.join(lad, 'Claude-Data', pkg, 'claude-code'));
     } catch {}
     roots.push(path.join(process.env.APPDATA || '', 'Claude', 'claude-code'));
-  } else {
+  } else if (process.platform === 'darwin') {
     roots.push(path.join(HOME, 'Library', 'Application Support', 'Claude', 'claude-code'));
+  } else {
+    roots.push(path.join(HOME, '.config', 'Claude', 'claude-code'));
   }
-  const exe = IS_WIN ? 'claude.exe' : 'claude';
+  const candidates = (dir) =>
+    IS_WIN
+      ? [path.join(dir, 'claude.exe')]
+      : process.platform === 'darwin'
+        ? [path.join(dir, 'claude.app', 'Contents', 'MacOS', 'claude'), path.join(dir, 'claude')]
+        : [path.join(dir, 'claude')];
   for (const root of roots) {
     for (const ver of semverDirs(root)) {
       const vdir = path.join(root, ver);
-      if (exists(path.join(vdir, exe))) return path.join(vdir, exe);
+      for (const c of candidates(vdir)) if (exists(c)) return c;
       try {
-        for (const h of fs.readdirSync(vdir)) if (exists(path.join(vdir, h, exe))) return path.join(vdir, h, exe);
+        for (const h of fs.readdirSync(vdir)) {
+          const hdir = path.join(vdir, h);
+          for (const c of candidates(hdir)) if (exists(c)) return c;
+        }
       } catch {}
     }
   }
@@ -83,6 +129,15 @@ function findCli(names, extra = []) {
   const p = onPath(names);
   if (p) return p;
   for (const c of extra) if (c && exists(c)) return c;
+  const exts = IS_WIN ? ['.exe', '.cmd', '.bat', ''] : [''];
+  for (const d of extraBinDirs()) {
+    for (const n of names) {
+      for (const e of exts) {
+        const c = path.join(d, n + e);
+        if (exists(c)) return c;
+      }
+    }
+  }
   return null;
 }
 
@@ -202,11 +257,11 @@ const CLI_AGENTS = {
 function mcpApps() {
   const lad = process.env.LOCALAPPDATA || '';
   const apps = [
-    ['antigravity', 'Antigravity', [path.join(lad, 'Programs', 'Antigravity', 'Antigravity.exe'), '/Applications/Antigravity.app']],
-    ['cursor', 'Cursor', [path.join(lad, 'Programs', 'cursor', 'Cursor.exe'), '/Applications/Cursor.app']],
-    ['windsurf', 'Windsurf', [path.join(lad, 'Programs', 'Windsurf', 'Windsurf.exe'), '/Applications/Windsurf.app']],
-    ['vscode', 'VS Code', [path.join(lad, 'Programs', 'Microsoft VS Code', 'Code.exe'), '/Applications/Visual Studio Code.app']],
-    ['claude-desktop', 'Claude Desktop', [path.join(lad, 'AnthropicClaude', 'claude.exe'), '/Applications/Claude.app']],
+    ['antigravity', 'Antigravity', [path.join(lad, 'Programs', 'Antigravity', 'Antigravity.exe'), '/Applications/Antigravity.app', path.join(HOME, 'Applications', 'Antigravity.app')]],
+    ['cursor', 'Cursor', [path.join(lad, 'Programs', 'cursor', 'Cursor.exe'), '/Applications/Cursor.app', path.join(HOME, 'Applications', 'Cursor.app')]],
+    ['windsurf', 'Windsurf', [path.join(lad, 'Programs', 'Windsurf', 'Windsurf.exe'), '/Applications/Windsurf.app', path.join(HOME, 'Applications', 'Windsurf.app')]],
+    ['vscode', 'VS Code', [path.join(lad, 'Programs', 'Microsoft VS Code', 'Code.exe'), '/Applications/Visual Studio Code.app', path.join(HOME, 'Applications', 'Visual Studio Code.app')]],
+    ['claude-desktop', 'Claude Desktop', [path.join(lad, 'AnthropicClaude', 'claude.exe'), '/Applications/Claude.app', path.join(HOME, 'Applications', 'Claude.app')]],
   ];
   const out = [];
   for (const [id, name, paths] of apps) {
