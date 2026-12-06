@@ -3,6 +3,7 @@ import { PRESETS, listModels, streamChat, kindOf } from './lib/providers.js';
 import { renderMarkdown } from './lib/markdown.js';
 import { conversationToMarkdown, downloadText, fileSafe } from './lib/export.js';
 import { t, setLang, applyI18n, locale } from './lib/i18n.js';
+import { installCommand, downloadInstaller } from './lib/installer.js';
 import {
   loadSettings,
   saveSettings,
@@ -33,7 +34,17 @@ let pendingApproval = null; // resolve fn
 let editingProfile = null;
 let port = null; // long-lived connection to background for local-AI runs
 let lastBridge = null;
+let directLocalAgents = [];
 const portHandlers = new Set();
+
+async function scanDirectLocalServers() {
+  try {
+    directLocalAgents = (await chrome.runtime.sendMessage({ type: 'scan-local-servers' })) || [];
+  } catch {
+    directLocalAgents = [];
+  }
+  renderAgentList();
+}
 
 function localPort() {
   if (port) return port;
@@ -1073,6 +1084,7 @@ function openSettings() {
   renderProfiles();
   refreshBridge();
   detectAgents(false);
+  if (lastBridge?.state !== 'on') scanDirectLocalServers();
 }
 
 function renderDefaultProfileSelect() {
@@ -1099,12 +1111,66 @@ function renderBrowserList() {
   }
 }
 
+function renderAgentRow(box, a) {
+  const row = el('div', 'a-item');
+  const tag = a.mode === 'local' ? `<span class="mode-tag local">${escapeHtml(t('set.tagLocal'))}</span>` : a.mode === 'api-local' ? `<span class="mode-tag api">${escapeHtml(t('set.tagLocalModel'))}</span>` : '<span class="mode-tag">MCP</span>';
+  row.innerHTML = `<div class="meta"><b>${escapeHtml(a.name)}</b><small>${escapeHtml([a.version, a.noteKey ? t(a.noteKey, { id: a.id }) : a.note].filter(Boolean).join(' · '))}</small></div>${tag}`;
+  const btn = el('button', 'btn sm');
+  if (a.mode === 'mcp') {
+    btn.textContent = t('set.mcpConfig');
+    btn.title = t('set.mcpConfigTitle');
+    btn.onclick = () => {
+      const cfg = { mcpServers: { 'omni-browser': { command: 'node', args: [mcpServerPath()] } } };
+      navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
+      btn.textContent = t('set.copied');
+      setTimeout(() => (btn.textContent = t('set.mcpConfig')), 1500);
+    };
+  } else {
+    const has =
+      a.mode === 'local'
+        ? settings.profiles.some((p) => p.kind === 'local' && p.agent === a.id)
+        : settings.profiles.some((p) => p.preset === a.preset && p.baseUrl === a.baseUrl);
+    btn.textContent = has ? t('set.added') : t('set.add');
+    btn.disabled = has;
+    btn.onclick = async () => {
+      await addDetected(a);
+      renderProfiles();
+      renderDefaultProfileSelect();
+      renderAgentList();
+    };
+  }
+  row.appendChild(btn);
+  box.appendChild(row);
+}
+
 function renderAgentList() {
   const box = $('agentList');
   if (!box) return;
   box.innerHTML = '';
   if (lastBridge?.state !== 'on') {
-    box.appendChild(el('div', 'muted small', escapeHtml(t('set.scanNeedsBridge'))));
+    for (const a of directLocalAgents) renderAgentRow(box, a);
+    const setupBox = el('div', 'setup-box');
+    setupBox.appendChild(el('div', 'muted small', escapeHtml(t('set.scanNeedsBridge'))));
+    const cmd = installCommand(chrome.runtime.id);
+    setupBox.appendChild(el('code', 'setup-cmd', escapeHtml(cmd)));
+    const btns = el('div', 'row gap wrap');
+    const dl = el('button', 'btn primary sm', escapeHtml(t('set.installBridge')));
+    dl.onclick = () => {
+      const file = downloadInstaller(chrome.runtime.id);
+      dl.textContent = t('setup.downloaded', { file });
+      setTimeout(() => (dl.textContent = t('set.installBridge')), 2500);
+    };
+    const cp = el('button', 'btn sm', escapeHtml(t('set.copyInstall')));
+    cp.onclick = async () => {
+      await navigator.clipboard.writeText(cmd).catch(() => {});
+      cp.textContent = t('set.copied');
+      setTimeout(() => (cp.textContent = t('set.copyInstall')), 1500);
+    };
+    const open = el('button', 'btn sm', escapeHtml(t('set.openSetup')));
+    open.onclick = () => chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') }).catch(() => {});
+    btns.append(dl, cp, open);
+    setupBox.appendChild(btns);
+    box.appendChild(setupBox);
     return;
   }
   const list = lastBridge.agents;
@@ -1113,34 +1179,7 @@ function renderAgentList() {
     return;
   }
   if (!list.length) box.appendChild(el('div', 'muted small', escapeHtml(t('set.noneFound'))));
-  for (const a of list) {
-    const row = el('div', 'a-item');
-    const tag = a.mode === 'local' ? `<span class="mode-tag local">${escapeHtml(t('set.tagLocal'))}</span>` : a.mode === 'api-local' ? `<span class="mode-tag api">${escapeHtml(t('set.tagLocalModel'))}</span>` : '<span class="mode-tag">MCP</span>';
-    row.innerHTML = `<div class="meta"><b>${escapeHtml(a.name)}</b><small>${escapeHtml([a.version, a.noteKey ? t(a.noteKey, { id: a.id }) : a.note].filter(Boolean).join(' · '))}</small></div>${tag}`;
-    const btn = el('button', 'btn sm');
-    if (a.mode === 'mcp') {
-      btn.textContent = t('set.mcpConfig');
-      btn.title = t('set.mcpConfigTitle');
-      btn.onclick = () => {
-        const cfg = { mcpServers: { 'omni-browser': { command: 'node', args: [mcpServerPath()] } } };
-        navigator.clipboard.writeText(JSON.stringify(cfg, null, 2));
-        btn.textContent = t('set.copied');
-        setTimeout(() => (btn.textContent = t('set.mcpConfig')), 1500);
-      };
-    } else {
-      const has = a.mode === 'local' && settings.profiles.some((p) => p.kind === 'local' && p.agent === a.id);
-      btn.textContent = has ? t('set.added') : t('set.add');
-      btn.disabled = has;
-      btn.onclick = async () => {
-        await addDetected(a);
-        renderProfiles();
-        renderDefaultProfileSelect();
-        renderAgentList();
-      };
-    }
-    row.appendChild(btn);
-    box.appendChild(row);
-  }
+  for (const a of list) renderAgentRow(box, a);
 }
 
 // Where the MCP server lives on this computer (reported by the broker; used by "copy MCP config").
@@ -1385,9 +1424,14 @@ function bindUI() {
   document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => $(b.dataset.close).classList.add('hidden')));
 
   $('detectBtn').onclick = () => {
-    if (lastBridge) lastBridge.agents = null;
-    renderAgentList();
-    detectAgents(true);
+    if (lastBridge?.state === 'on') {
+      lastBridge.agents = null;
+      renderAgentList();
+      detectAgents(true);
+    } else {
+      refreshBridge();
+      scanDirectLocalServers();
+    }
   };
   $('setLanguage').addEventListener('change', async () => {
     settings.language = $('setLanguage').value;

@@ -17,7 +17,12 @@ async function setup() {
   });
   chrome.alarms.create('omni-bridge', { periodInMinutes: 0.5 });
 }
-chrome.runtime.onInstalled.addListener(setup);
+chrome.runtime.onInstalled.addListener((details) => {
+  setup();
+  if (details?.reason === 'install') {
+    chrome.tabs.create({ url: chrome.runtime.getURL('setup.html') }).catch(() => {});
+  }
+});
 chrome.runtime.onStartup.addListener(setup);
 
 chrome.contextMenus.onClicked.addListener(async (info, tab) => {
@@ -73,6 +78,10 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     }
     return;
   }
+  if (msg.type === 'scan-local-servers') {
+    scanLocalServers().then(sendResponse, () => sendResponse([]));
+    return true;
+  }
   if (msg.type === 'settings-changed') {
     loadSettings().then((s) => {
       const before = t('ctx.ask');
@@ -84,6 +93,54 @@ chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     return;
   }
 });
+
+// Direct local model server scan (works even without the bridge running).
+async function probeJson(url, ms = 1200) {
+  const ctl = new AbortController();
+  const timer = setTimeout(() => ctl.abort(), ms);
+  try {
+    const r = await fetch(url, { signal: ctl.signal });
+    if (!r.ok) return null;
+    return await r.json();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function scanLocalServers() {
+  const [ollama, lm] = await Promise.all([
+    probeJson('http://127.0.0.1:11434/api/tags'),
+    probeJson('http://127.0.0.1:1234/v1/models'),
+  ]);
+  const out = [];
+  if (ollama && Array.isArray(ollama.models)) {
+    const models = ollama.models.map((m) => m.name).filter(Boolean);
+    out.push({
+      id: 'ollama',
+      name: 'Ollama',
+      mode: 'api-local',
+      preset: 'ollama',
+      baseUrl: 'http://localhost:11434/v1',
+      models,
+      note: models.length ? `${models.length} model` : 'http://localhost:11434',
+    });
+  }
+  if (lm && Array.isArray(lm.data)) {
+    const models = lm.data.map((m) => m.id).filter(Boolean);
+    out.push({
+      id: 'lmstudio',
+      name: 'LM Studio',
+      mode: 'api-local',
+      preset: 'lmstudio',
+      baseUrl: 'http://localhost:1234/v1',
+      models,
+      note: models.length ? `${models.length} model` : 'http://localhost:1234',
+    });
+  }
+  return out;
+}
 
 // ------------------------------------------------------------------ MCP bridge (WebSocket client)
 // The local mcp/server.js broker accepts this connection and forwards tool calls from any MCP client

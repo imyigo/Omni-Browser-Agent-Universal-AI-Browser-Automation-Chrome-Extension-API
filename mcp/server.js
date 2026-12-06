@@ -11,6 +11,8 @@
  *   node server.js login [claude-code|codex|gemini]   one-time sign-in for local AI mode
  *   node server.js reload     reload the extension in connected browsers (after code changes)
  *   node server.js trust ID   trust an extension id (Chrome Web Store install) without a token
+ *   node server.js install [ID]  install always-on background bridge (macOS LaunchAgent / Windows Startup / Linux systemd)
+ *   node server.js uninstall  remove the background bridge service
  *
  * The first process to start binds 127.0.0.1:17333 and becomes the broker; the Chrome extension
  * connects to it. Additional MCP processes (several AI tools at once) relay through that broker.
@@ -606,6 +608,176 @@ function startStdio() {
   process.stdin.on('end', () => process.exit(0));
 }
 
+// ------------------------------------------------------------------ background service installer
+
+function trustExtensionId(id) {
+  if (!/^[a-p]{32}$/.test(id || '')) return false;
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  let c = {};
+  try {
+    c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
+  } catch {}
+  c.trustedExtensionIds = [...new Set([...(c.trustedExtensionIds || []), id])];
+  fs.writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
+  return true;
+}
+
+function xmlEsc(s) {
+  return String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+
+function enrichedPath() {
+  const home = os.homedir();
+  const extra =
+    process.platform === 'win32'
+      ? []
+      : [
+          path.dirname(process.execPath),
+          '/opt/homebrew/bin',
+          '/usr/local/bin',
+          path.join(home, '.local', 'bin'),
+          path.join(home, '.npm-global', 'bin'),
+          '/usr/bin',
+          '/bin',
+          '/usr/sbin',
+          '/sbin',
+        ];
+  const parts = [...(process.env.PATH || '').split(path.delimiter), ...extra].filter(Boolean);
+  return [...new Set(parts)].join(path.delimiter);
+}
+
+function brokerLaunchArgs() {
+  const selfPath = path.resolve(__filename);
+  const inNpxCache = /[/\\]_npx[/\\]/.test(selfPath);
+  if (inNpxCache) {
+    const npxBin = path.join(path.dirname(process.execPath), process.platform === 'win32' ? 'npx.cmd' : 'npx');
+    if (fs.existsSync(npxBin)) return [npxBin, '-y', 'omni-browser-agent', 'broker'];
+  }
+  return [process.execPath, selfPath, 'broker'];
+}
+
+function installService(extId) {
+  const { execFileSync, spawn } = require('child_process');
+  fs.mkdirSync(CONFIG_DIR, { recursive: true });
+  if (extId) {
+    if (trustExtensionId(extId)) console.log(`Trusted extension added: ${extId}`);
+    else console.log(`Warning: "${extId}" is not a valid 32-letter Chrome extension ID (skipped trust).`);
+  }
+  const args = brokerLaunchArgs();
+  const logFile = path.join(CONFIG_DIR, 'bridge.log');
+
+  if (process.platform === 'darwin') {
+    const plistDir = path.join(os.homedir(), 'Library', 'LaunchAgents');
+    const plistPath = path.join(plistDir, 'com.omni.browser-agent.plist');
+    fs.mkdirSync(plistDir, { recursive: true });
+    const plist = `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>com.omni.browser-agent</string>
+  <key>ProgramArguments</key>
+  <array>
+${args.map((a) => `    <string>${xmlEsc(a)}</string>`).join('\n')}
+  </array>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>${xmlEsc(enrichedPath())}</string>
+    <key>HOME</key>
+    <string>${xmlEsc(os.homedir())}</string>
+  </dict>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>KeepAlive</key>
+  <true/>
+  <key>StandardOutPath</key>
+  <string>${xmlEsc(logFile)}</string>
+  <key>StandardErrorPath</key>
+  <string>${xmlEsc(logFile)}</string>
+</dict>
+</plist>
+`;
+    fs.writeFileSync(plistPath, plist, 'utf8');
+    try {
+      execFileSync('launchctl', ['unload', plistPath], { stdio: 'ignore' });
+    } catch {}
+    try {
+      execFileSync('launchctl', ['load', '-w', plistPath], { stdio: 'inherit' });
+    } catch (e) {
+      console.log('launchctl load warning:', e.message);
+    }
+    console.log(`Installed macOS LaunchAgent: ${plistPath}`);
+  } else if (process.platform === 'win32') {
+    const startupDir = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup');
+    const vbsPath = path.join(startupDir, 'omni-browser-agent.vbs');
+    fs.mkdirSync(startupDir, { recursive: true });
+    const cmdLine = args.map((a) => `"${a.replace(/"/g, '""')}"`).join(' ');
+    const vbs = `Set WshShell = CreateObject("WScript.Shell")\r\nWshShell.Run "${cmdLine.replace(/"/g, '""')}", 0, False\r\n`;
+    fs.writeFileSync(vbsPath, vbs, 'utf8');
+    spawn(args[0], args.slice(1), { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    console.log(`Installed Windows startup service: ${vbsPath}`);
+  } else {
+    const unitDir = path.join(os.homedir(), '.config', 'systemd', 'user');
+    const unitPath = path.join(unitDir, 'omni-browser-agent.service');
+    fs.mkdirSync(unitDir, { recursive: true });
+    const execStart = args.map((a) => (/\s/.test(a) ? `"${a}"` : a)).join(' ');
+    const unit = `[Unit]
+Description=Omni Browser Agent Bridge
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=${execStart}
+Environment=PATH=${enrichedPath()}
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target
+`;
+    fs.writeFileSync(unitPath, unit, 'utf8');
+    try {
+      execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
+      execFileSync('systemctl', ['--user', 'enable', '--now', 'omni-browser-agent.service'], { stdio: 'inherit' });
+    } catch {
+      spawn(args[0], args.slice(1), { detached: true, stdio: 'ignore' }).unref();
+    }
+    console.log(`Installed Linux user service: ${unitPath}`);
+  }
+  console.log(`Omni bridge is now running in the background on http://${HOST}:${PORT}.`);
+  console.log('Return to Chrome — Omni connects automatically.');
+}
+
+function uninstallService() {
+  const { execFileSync } = require('child_process');
+  if (process.platform === 'darwin') {
+    const plistPath = path.join(os.homedir(), 'Library', 'LaunchAgents', 'com.omni.browser-agent.plist');
+    try {
+      execFileSync('launchctl', ['unload', '-w', plistPath], { stdio: 'ignore' });
+    } catch {}
+    try {
+      fs.unlinkSync(plistPath);
+    } catch {}
+    console.log('Removed macOS LaunchAgent.');
+  } else if (process.platform === 'win32') {
+    const vbsPath = path.join(process.env.APPDATA || path.join(os.homedir(), 'AppData', 'Roaming'), 'Microsoft', 'Windows', 'Start Menu', 'Programs', 'Startup', 'omni-browser-agent.vbs');
+    try {
+      fs.unlinkSync(vbsPath);
+    } catch {}
+    console.log('Removed Windows startup service.');
+  } else {
+    const unitPath = path.join(os.homedir(), '.config', 'systemd', 'user', 'omni-browser-agent.service');
+    try {
+      execFileSync('systemctl', ['--user', 'disable', '--now', 'omni-browser-agent.service'], { stdio: 'ignore' });
+    } catch {}
+    try {
+      fs.unlinkSync(unitPath);
+    } catch {}
+    console.log('Removed Linux user service.');
+  }
+}
+
 // ------------------------------------------------------------------ main
 
 const cmd = process.argv[2];
@@ -632,17 +804,17 @@ if (cmd === 'token') {
 } else if (cmd === 'trust') {
   // Trust an extension id (e.g. the Chrome Web Store install) for token-free pairing.
   const id = process.argv[3] || '';
-  if (!/^[a-p]{32}$/.test(id)) {
+  if (!trustExtensionId(id)) {
     console.log('Usage: omni-browser-agent trust <extension-id>  (32 letters a-p; shown at the bottom of the panel settings)');
     process.exit(1);
   }
-  let c = {};
-  try {
-    c = JSON.parse(fs.readFileSync(CONFIG_FILE, 'utf8'));
-  } catch {}
-  c.trustedExtensionIds = [...new Set([...(c.trustedExtensionIds || []), id])];
-  fs.writeFileSync(CONFIG_FILE, JSON.stringify(c, null, 2), { mode: 0o600 });
   console.log(`Trusted extension added: ${id}`);
+  process.exit(0);
+} else if (cmd === 'install') {
+  installService(process.argv[3] || '');
+  process.exit(0);
+} else if (cmd === 'uninstall') {
+  uninstallService();
   process.exit(0);
 } else if (cmd === 'reload') {
   fetch(`http://127.0.0.1:${PORT}/reload-extension`, { method: 'POST', headers: { authorization: 'Bearer ' + TOKEN } })
@@ -656,7 +828,7 @@ if (cmd === 'token') {
     process.exit(0);
   });
 } else if (cmd === '--help' || cmd === '-h') {
-  process.stdout.write('Usage: node server.js [token|broker|agents|login <agent>|trust <id>|reload]\n');
+  process.stdout.write('Usage: node server.js [install [extId]|uninstall|token|broker|agents|login <agent>|trust <id>|reload]\n');
 } else if (!cmd && process.stdin.isTTY) {
   // Started by a person in a terminal (e.g. `npx omni-browser-agent`): run the bridge and say so.
   ensureTransport().then(() => {
