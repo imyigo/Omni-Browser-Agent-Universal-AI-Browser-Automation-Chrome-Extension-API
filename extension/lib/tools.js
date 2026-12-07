@@ -220,7 +220,12 @@ function rememberTask(r, knownUrl = '') {
   if (knownUrl && !/^about:blank|^chrome:\/\/newtab/i.test(knownUrl)) r.lastUrl = knownUrl;
   if (r.groupId != null && r.ownGroup) {
     ourGroups.add(r.groupId);
-    groupTasks.set(r.groupId, { taskKey: r.taskKey || '', taskName: r.taskName || '', color: r.color || 'orange' });
+    groupTasks.set(r.groupId, {
+      taskKey: r.taskKey || '',
+      taskName: r.taskName || '',
+      color: r.color || 'orange',
+      ownerRun: r.runKey || '',
+    });
   }
   if (r.taskKey) {
     const prev = tasks.get(r.taskKey);
@@ -325,7 +330,11 @@ async function joinGroup(r, tabId = r.tabId) {
     }
     const existingMeta = tab.groupId !== -1 && tab.groupId != null ? groupTasks.get(tab.groupId) : null;
     const isOurGroup = tab.groupId !== -1 && tab.groupId != null && ourGroups.has(tab.groupId);
-    const sameTaskGroup = isOurGroup && (!r.taskKey || !existingMeta?.taskKey || existingMeta.taskKey === r.taskKey);
+    const differentChatOwner = !!(r.mcp && r.runKey && existingMeta?.ownerRun && existingMeta.ownerRun !== r.runKey);
+    const sameTaskGroup =
+      isOurGroup &&
+      !differentChatOwner &&
+      (!r.taskKey || !existingMeta?.taskKey || existingMeta.taskKey === r.taskKey);
 
     if (tab.groupId !== -1 && tab.groupId != null && !isOurGroup) {
       // User's own manual group: keep it intact unless a dedicated task group was explicitly requested.
@@ -466,10 +475,11 @@ export async function ensurePanelGroup({ tabId, windowId, title = '' } = {}) {
 // Start a run bound to a task-specific tab & group. Reuses an existing tab for that task instead of opening a duplicate.
 export async function beginRun(key, { tabId, windowId, mcp = false, task = '', title = '', url = '', agentName = '' } = {}) {
   await loadRuns();
+  const explicitTabId = Number.isInteger(tabId);
   const prev = runs.get(key);
   const taskName = formatTaskName(task) || prev?.taskName || '';
   const taskKey = taskKeyOf(taskName);
-  let color = prev?.color || pickTaskColor(taskKey);
+  let color = prev?.color || pickTaskColor(taskKey || (mcp ? key : ''));
   let groupId = prev?.groupId ?? null;
   let ownGroup = prev?.ownGroup ?? false;
 
@@ -509,14 +519,17 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
   }
   if (!Number.isInteger(tabId)) return null;
 
-  // 3. If starting a NEW task while the candidate tab belongs to a DIFFERENT *currently active* Omni task group,
-  //    open a fresh tab for this new task instead of colliding with the other running task.
-  if (taskKey && !existingTask) {
+  // 3. Isolate distinct chats / tasks:
+  //    - If starting a NEW task while another task is running in the candidate tab's group, open a fresh tab.
+  //    - If a DIFFERENT desktop/MCP chat starts without pinning an explicit tabId and the candidate tab belongs
+  //      to another chat's Omni tab group, open a fresh tab in its OWN separate tab group!
+  if (!existingTask) {
     const cand = await chrome.tabs.get(tabId).catch(() => null);
     if (cand && cand.groupId !== -1 && ourGroups.has(cand.groupId)) {
       const meta = groupTasks.get(cand.groupId);
-      const otherRunning = [...runs.values()].some((o) => o.groupId === cand.groupId && o.taskKey && o.taskKey !== taskKey);
-      if (otherRunning && meta?.taskKey && meta.taskKey !== taskKey) {
+      const otherTaskRunning = taskKey && [...runs.values()].some((o) => o.groupId === cand.groupId && o.taskKey && o.taskKey !== taskKey);
+      const differentDesktopChat = mcp && !explicitTabId && meta?.ownerRun && meta.ownerRun !== key;
+      if ((otherTaskRunning && meta?.taskKey && meta.taskKey !== taskKey) || differentDesktopChat) {
         const bg = (await workspacePrefs()).bg;
         const created = await chrome.tabs.create({ active: !bg, windowId: cand.windowId });
         tabId = created.id;
@@ -529,6 +542,7 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
   const boundTab = await chrome.tabs.get(tabId).catch(() => null);
   if (boundTab?.url && !isBlankTab(boundTab)) lastUrl = boundTab.url;
   const r = {
+    runKey: key,
     tabId,
     groupId,
     ownGroup,
