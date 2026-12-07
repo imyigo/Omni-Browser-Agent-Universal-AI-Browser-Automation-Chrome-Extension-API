@@ -1239,6 +1239,8 @@ chrome.runtime.onConnect.addListener((port) => {
       else port.postMessage({ type: 'detect-failed' });
     } else if (msg.type === 'configure-mcp') {
       if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'configure-mcp', appId: msg.appId, remove: !!msg.remove }));
+    } else if (msg.type === 'agent-login') {
+      if (ws && ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify({ type: 'agent-login', agent: msg.agent }));
     }
   });
   port.onDisconnect.addListener(() => {

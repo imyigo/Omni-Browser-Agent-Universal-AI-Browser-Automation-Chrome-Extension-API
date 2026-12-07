@@ -602,7 +602,7 @@ function pickReadyAgent() {
   if (localOk) return localOk;
   const apiLocal = all.find((a) => a.mode === 'api-local' && a.models?.length);
   if (apiLocal) return apiLocal;
-  return all.find((a) => a.mode === 'local' || a.mode === 'api-local') || null;
+  return all.find((a) => a.mode === 'api-local') || null;
 }
 
 async function autoActivateDetected() {
@@ -1505,7 +1505,21 @@ async function startLocalRun(profile, taskTitle = '') {
     turn.appendChild(el('div', 'usage', escapeHtml(t('chat.usageLocal', { name: profile.name, input: (done.usage.input || 0).toLocaleString(locale()), output: (done.usage.output || 0).toLocaleString(locale()) }))));
   }
   const stopped = done.stopped || controller.signal.aborted;
-  if (done.error) notice(stopped ? t('chat.stopped') : done.error, stopped ? '' : 'err', !stopped);
+  if (done.error) {
+    const n = notice(stopped ? t('chat.stopped') : done.error, stopped ? '' : 'err', !stopped);
+    if (!stopped && /not signed in|login/i.test(done.error) && profile?.agent) {
+      const signInBtn = el('button', 'btn primary sm', escapeHtml(t('set.signIn')));
+      signInBtn.style.marginLeft = '6px';
+      signInBtn.onclick = () => {
+        try {
+          localPort().postMessage({ type: 'agent-login', agent: profile.agent });
+          signInBtn.textContent = t('set.signingIn');
+          setTimeout(() => detectAgents(true), 6000);
+        } catch {}
+      };
+      n.appendChild(signInBtn);
+    }
+  }
   running = null;
   pendingApproval = null;
   setRunning(false);
@@ -1670,6 +1684,16 @@ function renderAgentRow(box, a) {
       } catch {
         btn.disabled = false;
       }
+    };
+  } else if (a.mode === 'local' && a.loggedIn === false) {
+    btn.className = 'btn primary sm';
+    btn.textContent = t('set.signIn');
+    btn.onclick = () => {
+      try {
+        localPort().postMessage({ type: 'agent-login', agent: a.id });
+        btn.textContent = t('set.signingIn');
+        setTimeout(() => detectAgents(true), 6000);
+      } catch {}
     };
   } else {
     const has =

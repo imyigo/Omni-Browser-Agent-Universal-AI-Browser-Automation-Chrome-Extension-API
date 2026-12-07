@@ -32,7 +32,7 @@ const path = require('path');
 const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { upgradeWebSocket } = require('./ws-server');
-const { detectAgents, runLocalAgent, loginCommand, configureMcpApp } = require('./local-agents');
+const { detectAgents, runLocalAgent, loginCommand, launchLogin, configureMcpApp } = require('./local-agents');
 
 const VERSION = '1.2.0';
 const PORT = Number(process.env.OMNI_PORT || 17333);
@@ -871,6 +871,9 @@ function createBroker() {
           const res = configureMcpApp(msg.appId, !!msg.remove);
           send({ type: 'mcp-configured', reqId: msg.reqId, ...res });
           send({ type: 'agents', agents: await detectAgents(true) });
+        } else if (msg.type === 'agent-login') {
+          const res = launchLogin(String(msg.agent || ''));
+          send({ type: 'agent-login-result', reqId: msg.reqId, ...res });
         } else if (msg.type === 'agent-run') {
           const runId = String(msg.runId || crypto.randomUUID());
           const env = { OMNI_BROWSER: id, OMNI_CLIENT: 'local:' + runId };

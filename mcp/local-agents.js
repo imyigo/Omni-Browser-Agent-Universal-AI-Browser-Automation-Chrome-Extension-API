@@ -253,6 +253,13 @@ const CLI_AGENTS = {
   },
 };
 
+function antigravityConfigPaths() {
+  return [
+    path.join(HOME, '.gemini', 'config', 'mcp_config.json'),
+    path.join(HOME, '.gemini', 'antigravity', 'mcp_config.json'),
+  ];
+}
+
 function mcpConfigPath(id) {
   const appdata = process.env.APPDATA || path.join(HOME, 'AppData', 'Roaming');
   if (id === 'claude-desktop') {
@@ -261,7 +268,13 @@ function mcpConfigPath(id) {
     return path.join(HOME, '.config', 'Claude', 'claude_desktop_config.json');
   }
   if (id === 'cursor') return path.join(HOME, '.cursor', 'mcp.json');
-  if (id === 'antigravity') return path.join(HOME, '.gemini', 'antigravity', 'mcp_config.json');
+  if (id === 'antigravity') {
+    const [modern, legacy] = antigravityConfigPaths();
+    if (exists(modern)) return modern;
+    if (fs.existsSync(path.dirname(modern))) return modern;
+    if (exists(legacy)) return legacy;
+    return modern;
+  }
   if (id === 'windsurf') return path.join(HOME, '.codeium', 'windsurf', 'mcp_config.json');
   if (id === 'vscode') {
     if (IS_WIN) return path.join(appdata, 'Code', 'User', 'mcp.json');
@@ -276,15 +289,16 @@ function mcpKeyFor(id) {
 }
 
 function isMcpConfigured(id) {
-  const cfgPath = mcpConfigPath(id);
-  if (!cfgPath || !exists(cfgPath)) return false;
-  try {
-    const j = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-    const root = j?.[mcpKeyFor(id)] || j?.mcpServers;
-    return !!(root && root['omni-browser']);
-  } catch {
-    return false;
+  const paths = id === 'antigravity' ? antigravityConfigPaths() : [mcpConfigPath(id)];
+  for (const cfgPath of paths) {
+    if (!cfgPath || !exists(cfgPath)) continue;
+    try {
+      const j = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+      const root = j?.[mcpKeyFor(id)] || j?.mcpServers;
+      if (root && root['omni-browser']) return true;
+    } catch {}
   }
+  return false;
 }
 
 function configureMcpApp(id, remove = false) {
@@ -607,4 +621,35 @@ function loginCommand(agent) {
   return { bin, args, env: cleanEnv() };
 }
 
-module.exports = { detectAgents, runLocalAgent, loginCommand, configureMcpApp, CLI_AGENTS };
+// One-click sign-in launcher triggered from the extension UI (opens interactive terminal / browser OAuth).
+function launchLogin(agent) {
+  const lc = loginCommand(agent);
+  if (!lc) return { ok: false, error: `${agent} not found on this computer.` };
+  try {
+    if (IS_WIN) {
+      const cmdLine = [quoteCmd(lc.bin), ...lc.args.map(quoteCmd)].join(' ');
+      const child = spawn(process.env.ComSpec || 'cmd.exe', ['/c', 'start', '""', 'cmd.exe', '/c', cmdLine], {
+        detached: true,
+        stdio: 'ignore',
+        env: lc.env,
+        windowsVerbatimArguments: true,
+      });
+      child.unref();
+    } else if (process.platform === 'darwin') {
+      const shQuote = (s) => "'" + String(s).replace(/'/g, "'\\''") + "'";
+      const cmdStr = [shQuote(lc.bin), ...lc.args.map(shQuote)].join(' ');
+      const script = `tell application "Terminal"\nactivate\ndo script "${cmdStr.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"\nend tell`;
+      const child = spawn('osascript', ['-e', script], { detached: true, stdio: 'ignore', env: lc.env });
+      child.unref();
+    } else {
+      const child = spawn(lc.bin, lc.args, { detached: true, stdio: 'ignore', env: lc.env });
+      child.unref();
+    }
+    detectCache = null;
+    return { ok: true, agent };
+  } catch (e) {
+    return { ok: false, error: e.message };
+  }
+}
+
+module.exports = { detectAgents, runLocalAgent, loginCommand, launchLogin, configureMcpApp, CLI_AGENTS };
