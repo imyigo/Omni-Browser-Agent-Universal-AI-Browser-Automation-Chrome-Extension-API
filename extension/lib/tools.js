@@ -2187,12 +2187,13 @@ export function pageOverlay(cmd) {
         transition:opacity .2s,transform .2s}
       .act.on{opacity:1;transform:translateY(0)}
       .cur{position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;opacity:0;
-        transition:transform .38s cubic-bezier(.22,.9,.3,1),opacity .25s;will-change:transform;filter:drop-shadow(0 3px 6px rgba(0,0,0,.38))}
+        transition:opacity .22s;will-change:transform;filter:drop-shadow(0 3px 6px rgba(0,0,0,.38))}
       .cur.on{opacity:1}
       .cur svg{transition:transform .12s ease}
       .cur.press svg{transform:scale(.82)}
-      .tag{position:absolute;left:22px;top:20px;font:600 11px/1 system-ui,sans-serif;color:#fff;background:#d97757;
-        padding:3px 7px;border-radius:6px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+      .tag{position:absolute;left:22px;top:20px;max-width:220px;overflow:hidden;text-overflow:ellipsis;
+        font:600 11.5px/1.2 system-ui,sans-serif;color:#fff;background:#d97757;
+        padding:4px 8px;border-radius:7px;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,.28)}
       .rip{position:fixed;width:38px;height:38px;margin:-19px 0 0 -19px;border-radius:50%;pointer-events:none;
         border:2px solid #d97757;background:rgba(217,119,87,.28);animation:rip .55s ease-out forwards}
       @keyframes rip{from{transform:scale(.3);opacity:1}to{transform:scale(1.7);opacity:0}}
@@ -2241,12 +2242,14 @@ export function pageOverlay(cmd) {
       curTimer: 0,
       hlTimer: 0,
       fbTimer: 0,
+      animRaf: 0,
       cur: root.querySelector('.cur'),
+      tag: root.querySelector('.tag'),
       active: false,
       run: '',
       origTitle: null,
-      x: innerWidth / 2,
-      y: innerHeight / 2,
+      x: Math.round(innerWidth * 0.5),
+      y: Math.round(innerHeight * 0.35),
     };
     o.cur.style.transform = `translate(${o.x}px,${o.y}px)`;
     const showNotice = (txt) => {
@@ -2336,14 +2339,20 @@ export function pageOverlay(cmd) {
   const hasObstacles = Array.isArray(cmd.obstacles) && cmd.obstacles.length > 0;
   if (cmd.handoffLabel && (cmd.state === 'handoff' || hasObstacles)) {
     o.title.textContent = cmd.handoffLabel;
-    o.root.querySelector('.tag').textContent = cmd.handoffLabel.slice(0, 22);
+    if (!cmd.action && !o.cur.classList.contains('on')) o.tag.textContent = cmd.handoffLabel.slice(0, 28);
   } else if (cmd.label) {
     o.title.textContent = cmd.label;
-    o.root.querySelector('.tag').textContent = cmd.label.slice(0, 22);
+    if (!cmd.action && !o.cur.classList.contains('on')) o.tag.textContent = cmd.label.slice(0, 28);
   }
   if (cmd.action !== undefined) {
-    o.act.textContent = cmd.action || '';
-    o.act.classList.toggle('on', !!cmd.action);
+    // Only let step-only sync updates fill .act if it isn't already showing a specific tool action.
+    if (!cmd.softAction || !o.act.textContent) {
+      o.act.textContent = cmd.action || '';
+      o.act.classList.toggle('on', !!cmd.action);
+    }
+    if (!cmd.softAction && cmd.action) {
+      o.tag.textContent = String(cmd.action).slice(0, 34);
+    }
   }
   if (cmd.op === 'show' || cmd.op === 'sync') {
     if (cmd.state || hasObstacles) {
@@ -2403,21 +2412,48 @@ export function pageOverlay(cmd) {
   }
   if (cmd.op === 'move' || cmd.op === 'click') {
     o.cur.classList.add('on');
-    o.cur.style.transform = `translate(${cmd.x}px,${cmd.y}px)`;
-    o.x = cmd.x;
-    o.y = cmd.y;
-    if (cmd.op === 'click') {
-      setTimeout(() => {
-        o.cur.classList.add('press');
-        setTimeout(() => o.cur.classList.remove('press'), 160);
-        const r = document.createElement('div');
-        r.className = 'rip';
-        r.style.left = cmd.x + 'px';
-        r.style.top = cmd.y + 'px';
-        o.root.appendChild(r);
-        setTimeout(() => r.remove(), 600);
-      }, 340);
-    }
+    if (o.animRaf) cancelAnimationFrame(o.animRaf);
+    const sx = o.x;
+    const sy = o.y;
+    const tx = Number(cmd.x) || 0;
+    const ty = Number(cmd.y) || 0;
+    const dist = Math.hypot(tx - sx, ty - sy);
+    const dur = Math.max(160, Math.min(380, Math.round(dist * 0.65)));
+    // Subtle curved Bezier midpoint so the mouse visibly glides like a human hand.
+    const bend = (Math.random() > 0.5 ? 1 : -1) * Math.min(48, dist * 0.16);
+    const mx = (sx + tx) / 2 - (dist > 1 ? ((ty - sy) / dist) * bend : 0);
+    const my = (sy + ty) / 2 + (dist > 1 ? ((tx - sx) / dist) * bend : 0);
+    const t0 = performance.now();
+    const stepAnim = (now) => {
+      const p = Math.min(1, (now - t0) / dur);
+      const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+      const cx = (1 - e) * (1 - e) * sx + 2 * (1 - e) * e * mx + e * e * tx;
+      const cy = (1 - e) * (1 - e) * sy + 2 * (1 - e) * e * my + e * e * ty;
+      o.cur.style.transform = `translate(${Math.round(cx)}px,${Math.round(cy)}px)`;
+      o.x = cx;
+      o.y = cy;
+      if (p < 1) {
+        o.animRaf = requestAnimationFrame(stepAnim);
+      } else {
+        o.animRaf = 0;
+        o.x = tx;
+        o.y = ty;
+        o.cur.style.transform = `translate(${tx}px,${ty}px)`;
+        if (cmd.op === 'click') {
+          o.cur.classList.add('press');
+          setTimeout(() => o.cur.classList.remove('press'), 160);
+          const r = document.createElement('div');
+          r.className = 'rip';
+          r.style.left = tx + 'px';
+          r.style.top = ty + 'px';
+          o.root.appendChild(r);
+          setTimeout(() => r.remove(), 600);
+        }
+      }
+    };
+    o.animRaf = requestAnimationFrame(stepAnim);
+  } else if (cmd.op === 'pulse') {
+    o.cur.classList.add('on');
   }
   clearTimeout(o.curTimer);
   if (!o.active) {
@@ -2467,6 +2503,7 @@ async function syncOverlay(key, r, op = 'start', targetTabId = r?.tabId, silent 
         feedbackPlaceholder: tr('hud.feedbackPh', 'Guide agent…'),
         feedbackSendLabel: tr('btn.send', 'Send'),
         action: stepText,
+        softAction: true,
         stopLabel: t('hud.stop'),
         pauseLabel: st === 'paused' ? t('hud.resume') : t('hud.pause'),
         silent,
@@ -3057,7 +3094,8 @@ const impl = {
     const fid = p.frameId || 0;
     const fx = p.frameX ?? p.x;
     const fy = p.frameY ?? p.y;
-    await showCursor(tab.id, 'move', p.x, p.y);
+    const dirArrow = dir === 'up' ? '↑' : dir === 'down' ? '↓' : dir === 'left' ? '←' : '→';
+    await showCursor(tab.id, 'move', p.x, p.y, { action: `${t('tool.scroll')} ${dirArrow}` });
     const before = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
     let after = null;
     try {
@@ -3677,7 +3715,7 @@ const impl = {
     const from = await targetPoint(tab, { ref: input.from_ref, coordinate: input.from_coordinate });
     const to = await targetPoint(tab, { ref: input.to_ref, coordinate: input.to_coordinate });
     await attach(tab.id);
-    await showCursor(tab.id, 'move', from.x, from.y);
+    await showCursor(tab.id, 'move', from.x, from.y, { rect: from.rect, action: t('tool.drag') });
     await moveTo(tab.id, from.x, from.y);
     await mouse(tab.id, 'mousePressed', from.x, from.y, { button: 'left', clickCount: 1 });
     await sleep(80);
@@ -3688,7 +3726,7 @@ const impl = {
       await mouse(tab.id, 'mouseMoved', x, y, { button: 'left', buttons: 1 });
       await sleep(25);
     }
-    await showCursor(tab.id, 'click', to.x, to.y);
+    await showCursor(tab.id, 'click', to.x, to.y, { rect: to.rect, action: t('tool.drag') });
     await mouse(tab.id, 'mouseReleased', to.x, to.y, { button: 'left', clickCount: 1 });
     await sleep(200);
     return text(`Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y}).`);
