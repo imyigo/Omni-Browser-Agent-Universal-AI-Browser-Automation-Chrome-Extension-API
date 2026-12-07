@@ -21,7 +21,14 @@
     "storage",
     "unlimitedStorage",
     "alarms",
-    "contextMenus"
+    "contextMenus",
+    "bookmarks",
+    "history",
+    "downloads",
+    "sessions",
+    "cookies",
+    "notifications",
+    "topSites"
   ],
   "host_permissions": [
     "<all_urls>"

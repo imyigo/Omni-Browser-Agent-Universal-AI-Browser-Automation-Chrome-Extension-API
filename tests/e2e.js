@@ -1,5 +1,6 @@
 // End-to-end test: isolated headless Chrome + Omni extension + mock LLMs + MCP server.
 const { spawn } = require('child_process');
+const http = require('http');
 const os = require('os');
 const path = require('path');
 const fs = require('fs');
@@ -84,9 +85,37 @@ async function waitFor(fn, timeout = 20000, step = 250) {
 }
 
 (async () => {
-  await fetch('http://127.0.0.1:18999/log/reset').catch(() => {});
+  let mockProc = null;
+  let chromeProc = null;
+  const mcpProcs = [];
+  const cleanup = () => {
+    for (const p of mcpProcs) {
+      try { p.kill(); } catch {}
+    }
+    try { chromeProc?.kill(); } catch {}
+    if (mockProc && !mockProc.killed) {
+      try { mockProc.kill(); } catch {}
+      mockProc = null;
+    }
+  };
+  process.on('exit', cleanup);
+  process.on('SIGINT', () => { cleanup(); process.exit(130); });
+  process.on('SIGTERM', () => { cleanup(); process.exit(143); });
+
+  const mockUp = await fetch('http://127.0.0.1:18999/log/reset').then((r) => r.ok).catch(() => false);
+  if (!mockUp) {
+    mockProc = spawn('node', [path.join(__dirname, 'mockserver.js')], { stdio: ['ignore', 'pipe', 'pipe'] });
+    const ready = await waitFor(async () => {
+      const r1 = await fetch('http://127.0.0.1:18999/log/reset').catch(() => null);
+      const r2 = await fetch('http://127.0.0.1:18998/iframe-xorigin').catch(() => null);
+      return r1?.ok && r2?.ok;
+    }, 10000, 100);
+    if (!ready) throw new Error('mockserver.js failed to become ready on 18999/18998');
+  }
+  try {
   const c = new Chrome();
   c.launch();
+  chromeProc = c.proc;
   await sleep(1500);
   const { id: extId } = await c.send('Extensions.loadUnpacked', { path: EXT });
   check('extension loads', !!extId, extId);
@@ -153,8 +182,8 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('OpenAI-compatible agent loop completes', !!done, done ? '' : await c.eval(panel, 'document.body.innerText.slice(0,600)'));
   const pageState = await c.eval(page, `JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})`);
   check('agent actions changed the page', pageState === '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}', pageState);
-  const ui = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, ok: document.querySelectorAll('.tool.ok').length, err: document.querySelectorAll('.tool.err').length, table: !!document.querySelector('.md table'), errText: [...document.querySelectorAll('.tool.err .tool-body')].map(e=>e.innerText).join(' || ')})`);
-  check('UI shows tool cards all ok + markdown table', ui.tools === 7 && ui.ok === 7 && ui.table, JSON.stringify(ui));
+  const ui = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, groups: document.querySelectorAll('.tool-group').length, ok: document.querySelectorAll('.tool.ok').length, err: document.querySelectorAll('.tool.err').length, table: !!document.querySelector('.md table'), errText: [...document.querySelectorAll('.tool.err .tool-body')].map(e=>e.innerText).join(' || ')})`);
+  check('UI shows collapsible tool groups + tool cards all ok + markdown table', ui.tools === 7 && ui.ok === 7 && ui.groups >= 1 && ui.table, JSON.stringify(ui));
   const log1 = await (await fetch('http://127.0.0.1:18999/log')).json();
   check('screenshot forwarded as image to OpenAI-compatible API', log1.some((l) => l.api === 'openai' && l.hasImageMsg));
 
@@ -196,7 +225,9 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   await focusUser();
   const begun = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'bg1', tabId:${tabId}})`);
   let g = await groupOf(tabId);
-  check('run puts its tab in an orange "Omni" group', begun?.tabId === tabId && g?.title === 'Omni · working' && g?.color === 'orange', JSON.stringify(g));
+  check('run puts its tab in an orange "Omni" group', begun?.tabId === tabId && /^Omni · (working|çalışıyor)$/.test(g?.title || '') && g?.color === 'orange', JSON.stringify(g));
+  const hudPresent = await waitFor(() => c.eval(page, `!!document.querySelector('omni-agent-overlay')`), 3000, 100);
+  check('Claude-style HUD overlay automatically appears on working tab', !!hudPresent);
   const bgTool = (name, input = {}) => c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:${JSON.stringify(name)}, input:${JSON.stringify(input)}, ctx:{run:'bg1'}})`);
   r = await bgTool('find', { query: 'Artır' });
   const bgRef = (r.content[0].text.match(/button "Artır" \[ref=(e\d+)\]/) || [])[1];
@@ -230,7 +261,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   const gAppr = await groupOf(tabId);
   await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'bg1'})`);
   const gDone = await groupOf(tabId);
-  check('group shows "needs you" while waiting for approval, "✓" when done', gAppr?.title === 'Omni · needs you' && gAppr?.color === 'yellow' && gDone?.title === 'Omni ✓' && gDone?.color === 'green', `${JSON.stringify(gAppr)} ${JSON.stringify(gDone)}`);
+  check('group shows "needs you" while waiting for approval, "✓" when done', /^Omni · (needs you|onay bekliyor)$/.test(gAppr?.title || '') && gAppr?.color === 'yellow' && gDone?.title === 'Omni ✓' && gDone?.color === 'green', `${JSON.stringify(gAppr)} ${JSON.stringify(gDone)}`);
   await c.eval(panel, `chrome.tabs.remove(${newTabId}).then(()=>1)`);
 
   // Full agent loop from the panel: the user switches to another tab right after sending; the agent keeps
@@ -257,13 +288,359 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   );
   check('panel tab chip shows the working tab during the run', chipWorking === 'Omni Test Page', String(chipWorking));
   const g3 = await groupOf(tabId);
-  check('group marked done after the run', g3?.title === 'Omni ✓', JSON.stringify(g3));
+  check('group marked done after the run (task-specific title)', g3?.title === 'Formu doldur ✓' && g3?.color === 'green', JSON.stringify(g3));
+
+  // ---- Task-specific tab groups & no duplicate tab for existing task/URL
+  const tRun1 = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'taskA1', task:'Fiyat Araştırma', url:'http://127.0.0.1:18999/page?taskA'})`);
+  const gTaskA = await groupOf(tRun1.tabId);
+  check('task-specific tab group created with task name', !!tRun1?.tabId && gTaskA?.title === 'Fiyat Araştırma · …', JSON.stringify({ tRun1, gTaskA }));
+  const tRun2 = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'taskA2', task:'Fiyat Araştırma'})`);
+  check('same task reuses existing tab without opening a duplicate', tRun2?.tabId === tRun1?.tabId && tRun2?.groupId === tRun1?.groupId, JSON.stringify({ tRun1, tRun2 }));
+  const dupUrl = await c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:'tabs_create', input:{url:'http://127.0.0.1:18999/page?taskA', task:'Fiyat Araştırma'}, ctx:{run:'taskA2'}})`);
+  check('tabs_create reuses existing tab for same task/URL', /Reused existing tab/.test(dupUrl.content[0].text), dupUrl.content[0].text);
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'taskA1'})`);
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'taskA2'})`);
+  const gTaskADone = await groupOf(tRun1.tabId);
+  check('task-specific group marked done with task name', gTaskADone?.title === 'Fiyat Araştırma ✓' && gTaskADone?.color === 'green', JSON.stringify(gTaskADone));
+
+  // ---- UX edge case 1: User closes the task's tab, then runs the same task again -> automatically reopens lastUrl!
+  await c.eval(panel, `chrome.tabs.remove(${tRun1.tabId}).then(()=>1)`);
+  await sleep(300);
+  const tRunReopen = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'taskA3', task:'Fiyat Araştırma'})`);
+  const reopenedTab = tRunReopen?.tabId ? await c.eval(panel, `chrome.tabs.get(${tRunReopen.tabId}).then(t=>({id:t.id,url:t.url}))`) : null;
+  const gReopen = tRunReopen?.tabId ? await groupOf(tRunReopen.tabId) : null;
+  check(
+    'repeated task automatically reopens closed tab with its last URL & task group',
+    !!tRunReopen?.reopened && reopenedTab?.url === 'http://127.0.0.1:18999/page?taskA' && gReopen?.title === 'Fiyat Araştırma · …',
+    JSON.stringify({ tRunReopen, reopenedTab, gReopen }),
+  );
+
+  // ---- UX edge case 2: User closes the working tab MID-RUN -> tool seamlessly reopens it and succeeds!
+  await c.eval(panel, `chrome.tabs.remove(${tRunReopen.tabId}).then(()=>1)`);
+  await sleep(300);
+  const midRecover = await c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:'get_page_text', input:{}, ctx:{run:'taskA3'}})`);
+  const midInfo = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-info', run:'taskA3'})`);
+  check(
+    'mid-run closed tab automatically recovers and completes tool call',
+    !midRecover.isError && /page\?taskA/.test(midRecover.content[0].text) && !!midInfo?.tabId && midInfo.tabId !== tRunReopen.tabId,
+    midRecover.content[0].text.split('\n').slice(0, 2).join(' | '),
+  );
+
+  // ---- UX edge case 3: Multi-tab / concurrent multi-mode (2 tasks running in parallel in separate tabs & groups)
+  const tRunB = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'taskB1', task:'Haber Takibi', url:'http://127.0.0.1:18999/page?taskB'})`);
+  const gTaskB = await groupOf(tRunB.tabId);
+  const activeList = await c.eval(panel, `chrome.runtime.sendMessage({type:'runs-list'})`);
+  await sleep(300);
+  const pillsCount = await c.eval(panel, `document.querySelectorAll('#activeRunsBar .run-pill').length`);
+  check(
+    'concurrent multi-tab/multi-mode runs in separate task groups and shows live pills in panel',
+    tRunB?.tabId !== midInfo?.tabId && tRunB?.groupId !== midInfo?.groupId && gTaskB?.title === 'Haber Takibi · …' && activeList.length >= 2 && pillsCount >= 2,
+    JSON.stringify({ a: midInfo, b: tRunB, gTaskB, activeCount: activeList.length, pillsCount }),
+  );
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'taskB1'})`);
+  // ---- UX edge case 4: Pause & Resume (user takeover) + persistent task storage in local storage
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-pause', run:'taskA3'})`);
+  const gPaused = midInfo?.tabId ? await groupOf(midInfo.tabId) : null;
+  let resumedBeforeCall = false;
+  const pausedCall = c.eval(panel, `chrome.runtime.sendMessage({type:'tool', name:'get_page_text', input:{}, ctx:{run:'taskA3'}})`).then((res) => ({ res, resumedBeforeCall }));
+  await sleep(300);
+  resumedBeforeCall = true;
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-resume', run:'taskA3'})`);
+  const pauseRes = await pausedCall;
+  const persisted = await c.eval(panel, `chrome.storage.local.get('omniTasks').then(x=>x.omniTasks?.['fiyat araştırma']?.lastUrl||'')`);
+  check(
+    'pause/resume holds tool execution until resumed and persists task memory locally',
+    gPaused?.color === 'blue' && /⏸/.test(gPaused?.title || '') && pauseRes.resumedBeforeCall && !pauseRes.res.isError && /page\?taskA/.test(persisted),
+    JSON.stringify({ gPaused, resumedBeforeCall: pauseRes.resumedBeforeCall, persisted }),
+  );
+  await c.eval(panel, `chrome.runtime.sendMessage({type:'run-end', run:'taskA3'})`);
+  if (midInfo?.tabId) await c.eval(panel, `chrome.tabs.remove(${midInfo.tabId}).catch(()=>1)`);
+  if (tRunB?.tabId) await c.eval(panel, `chrome.tabs.remove(${tRunB.tabId}).catch(()=>1)`);
+
+  // ---- Full Chrome browser tools (tab_manage, tab_groups, windows, bookmarks, history, downloads, sessions, read_network)
+  r = await tool('tab_manage', { action: 'mute' });
+  check('tab_manage mute works', !r.isError && /Muted/.test(r.content[0].text), r.content[0].text);
+  await tool('tab_manage', { action: 'unmute' });
+  r = await tool('tab_groups', { action: 'list' });
+  check('tab_groups list works', !r.isError && /Formu doldur/.test(r.content[0].text), r.content[0].text.slice(0, 120));
+  r = await tool('windows', { action: 'list' });
+  check('windows list works', !r.isError && /Window \d+/.test(r.content[0].text), r.content[0].text.slice(0, 120));
+  r = await tool('bookmarks', { action: 'create', title: 'Omni E2E Bookmark', url: 'http://127.0.0.1:18999/page' });
+  const bmId = (r.content[0].text.match(/\[(\d+)\]/) || [])[1];
+  const bmSearch = await tool('bookmarks', { action: 'search', query: 'Omni E2E' });
+  if (bmId) await tool('bookmarks', { action: 'remove', id: bmId });
+  check('bookmarks create/search/remove works', !r.isError && /Omni E2E Bookmark/.test(bmSearch.content[0].text), bmSearch.content[0].text);
+  r = await tool('history', { action: 'search', query: '18999' });
+  check('history search works', !r.isError && /18999/.test(r.content[0].text), r.content[0].text.slice(0, 120));
+  r = await tool('downloads', { action: 'list' });
+  check('downloads list works', !r.isError, r.content[0].text.slice(0, 80));
+  r = await tool('sessions', { action: 'recent' });
+  check('sessions recent works', !r.isError, r.content[0].text.slice(0, 80));
+  r = await tool('read_network', {});
+  check('read_network works', !r.isError, r.content[0].text.slice(0, 80));
+
+  // ---- Obstacle handling: blocking popup/modal detection + auto-dismiss
+  await c.eval(
+    page,
+    `(() => {
+      const m = document.createElement('div');
+      m.id = 'test-cookie-modal';
+      m.setAttribute('role', 'dialog');
+      m.setAttribute('aria-modal', 'true');
+      m.style.cssText = 'position:fixed;inset:0;z-index:9999;background:rgba(0,0,0,.6);display:grid;place-items:center;';
+      m.innerHTML = '<div style="background:#fff;padding:24px;border-radius:12px;"><p>Çerezleri kabul ediyor musun?</p><button id="close-pop" onclick="document.getElementById(\\'test-cookie-modal\\').remove()">Kapat</button></div>';
+      document.body.appendChild(m);
+      return 1;
+    })()`,
+  );
+  const popRead = await tool('read_page', { filter: 'interactive' });
+  check('read_page detects blocking popup/modal at the very top', /ACTIVE POPUP \/ MODAL DETECTED/.test(popRead.content[0].text) && /button "Kapat"/.test(popRead.content[0].text), popRead.content[0].text.split('\n').slice(4, 8).join(' | '));
+  const popDismiss = await tool('dismiss_popups', {});
+  const popGone = await c.eval(page, `!document.getElementById('test-cookie-modal')`);
+  check('dismiss_popups automatically closes blocking popup/modal', !popDismiss.isError && /Dismissed 1 popup/.test(popDismiss.content[0].text) && !!popGone, popDismiss.content[0].text);
+
   await c.eval(panel, `chrome.tabs.update(${tabId}, {active:true}).then(()=>1)`);
+
+  // ---- Repeated post-reload background screenshot stability check (regression guard for 68/69 flakiness)
+  let bgReloadShotsOk = true;
+  for (let round = 0; round < 2; round++) {
+    await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/page?bgshot=${round}', active:true}).then(()=>1)`);
+    await sleep(300);
+    await focusUser();
+    const srBg = await tool('screenshot', {});
+    const imBg = srBg.content?.find((x) => x.type === 'image');
+    if (!imBg || imBg.data.length < 1000 || !(await userActive())) bgReloadShotsOk = false;
+  }
+  check('background-tab screenshot succeeds immediately after reload without switching user tab (2x)', bgReloadShotsOk);
+  await c.eval(panel, `chrome.tabs.update(${tabId}, {active:true}).then(()=>1)`);
+
+  // ---- R1 Obstacles: nested & cross-origin iframes (ports 18999 + 18998)
+  await tool('navigate', { url: 'http://127.0.0.1:18999/iframes' });
+  const ifrTree = (await tool('read_page', { filter: 'interactive' })).content[0].text;
+  const nestedBtnRef = (ifrTree.match(/button "Nested Click"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const nestedInRef = (ifrTree.match(/textbox "Nested Note"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const xBtnRef = (ifrTree.match(/button "Cross Origin Btn"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const xInRef = (ifrTree.match(/textbox "XOrigin Input"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  check(
+    'read_page traverses nested same-origin and cross-origin iframes',
+    !!nestedBtnRef && !!nestedInRef && !!xBtnRef && !!xInRef,
+    JSON.stringify({ nestedBtnRef, nestedInRef, xBtnRef, xInRef }),
+  );
+  const ifrFind = await tool('find', { query: 'Cross Origin Btn' });
+  const ifrText = await tool('get_page_text', {});
+  check(
+    'find & get_page_text extract from cross-origin and nested iframes',
+    /Cross Origin Btn/.test(ifrFind.content[0].text) && /Nested iframe body text/.test(ifrText.content[0].text) && /Cross-origin iframe text content/.test(ifrText.content[0].text),
+  );
+  await tool('click', { ref: nestedBtnRef });
+  await tool('type', { ref: nestedInRef, text: 'InNested' });
+  await tool('click', { ref: xBtnRef });
+  await tool('type', { ref: xInRef, text: 'InXOrigin' });
+  const ifrAfter = (await tool('read_page', {})).content[0].text;
+  const sameOriginVerified = await c.eval(
+    page,
+    `(() => { const d = document.getElementById('sameFrame').contentDocument.getElementById('nestedFrame').contentDocument; return JSON.stringify({ c: d.getElementById('nestedCount').textContent, v: d.getElementById('nestedIn').value }); })()`,
+  );
+  check(
+    'click & type work inside nested same-origin and cross-origin iframes',
+    sameOriginVerified === '{"c":"1","v":"InNested"}' && /value="InXOrigin"/.test(ifrAfter) && /- text "1"/.test(ifrAfter),
+    sameOriginVerified,
+  );
+
+  // ---- R1 Obstacles: open Shadow DOM + <slot> projection + hidden <input type="file"> upload_file
+  await tool('navigate', { url: 'http://127.0.0.1:18999/shadow' });
+  const shTree = (await tool('read_page', {})).content[0].text;
+  const sBtnRef = (shTree.match(/button "Shadow Action"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const sInRef = (shTree.match(/textbox "Shadow Field"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const slotBtnRef = (shTree.match(/button "Projected Slot Button"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const hiddenFileRef = (shTree.match(/textbox[^\n]*accept=\.txt,\.json hidden[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const shadowFileRef = (shTree.match(/textbox[^\n]*accept=\.txt hidden[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  check(
+    'read_page pierces open Shadow DOM, <slot> projection, and exposes hidden file inputs',
+    !!sBtnRef && !!sInRef && !!slotBtnRef && !!hiddenFileRef && !!shadowFileRef,
+    JSON.stringify({ sBtnRef, sInRef, slotBtnRef, hiddenFileRef, shadowFileRef }),
+  );
+  const shClick = await tool('click', { ref: sBtnRef });
+  const slotClick = await tool('click', { ref: slotBtnRef });
+  await tool('type', { ref: sInRef, text: 'ShadowVal' });
+  const shState = await c.eval(
+    page,
+    `JSON.stringify({ sCount: document.getElementById('card').shadowRoot.getElementById('sCount').textContent, sIn: document.getElementById('card').shadowRoot.getElementById('sIn').value, slotCount: document.getElementById('slotCount').textContent })`,
+  );
+  check(
+    'click & type inside open Shadow DOM and <slot> succeed without false obscuredBy warning',
+    !shClick.isError && !/obscured|covered/i.test(shClick.content[0].text) && !slotClick.isError && shState === '{"sCount":"1","sIn":"ShadowVal","slotCount":"1"}',
+    shState,
+  );
+  const tmpUpload = path.join(os.tmpdir(), 'omni-e2e-upload.txt');
+  fs.writeFileSync(tmpUpload, 'omni-upload-payload');
+  const up1 = await tool('upload_file', { ref: hiddenFileRef, files: [tmpUpload] });
+  const up2 = await tool('upload_file', { ref: shadowFileRef, files: [tmpUpload] });
+  const upOut = await c.eval(page, `JSON.stringify([hiddenFileOut.textContent, shadowFileOut.textContent])`);
+  try { fs.unlinkSync(tmpUpload); } catch {}
+  check(
+    'upload_file attaches local file to hidden and Shadow DOM file inputs',
+    !up1.isError && !up2.isError && upOut === '["omni-e2e-upload.txt","omni-e2e-upload.txt"]',
+    upOut,
+  );
+
+  // ---- R1 Obstacles: virtualized / infinite-scroll container inside overflow:hidden shell
+  await tool('navigate', { url: 'http://127.0.0.1:18999/virtual' });
+  const virtTree = (await tool('read_page', {})).content[0].text;
+  const row0Ref = (virtTree.match(/button "Row 0"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const virtScroll = await tool('scroll', { ref: row0Ref, direction: 'down', amount: 6 });
+  const row45 = await waitFor(async () => {
+    const res = await tool('find', { query: 'Row 45' });
+    return /button "Row 45"/.test(res.content[0].text) ? res : null;
+  }, 2000, 100) || (await tool('find', { query: 'Row 45' }));
+  const winY = await c.eval(page, `window.scrollY`);
+  const vDiag = await c.eval(page, `JSON.stringify({ st: vList.scrollTop, sh: vList.scrollHeight, n: vList.children.length })`);
+  check(
+    'scroll targets inner overflow-y container in overflow:hidden shell and triggers lazy rows',
+    /scrollable y=/.test(virtTree) && /changed=true/.test(virtScroll.content[0].text) && winY === 0 && /button "Row 45"/.test(row45.content[0].text),
+    `${virtScroll.content[0].text} | hasHint=${/scrollable y=/.test(virtTree)} winY=${winY} vDiag=${vDiag} row45=${row45.content[0].text.slice(0, 60)}`,
+  );
+
+  // ---- R1 Obstacles: SPA history.pushState + delayed async DOM render
+  await tool('navigate', { url: 'http://127.0.0.1:18999/spa' });
+  const spaGoRef = ((await tool('find', { query: 'Go Details' })).content[0].text.match(/\[ref=(e\d+)\]/) || [])[1];
+  const spaClick = await tool('click', { ref: spaGoRef });
+  const spaConfirmFind = await tool('find', { query: 'Confirm Detail' });
+  const spaConfirmRef = (spaConfirmFind.content[0].text.match(/\[ref=(e\d+)\]/) || [])[1];
+  if (spaConfirmRef) await tool('click', { ref: spaConfirmRef });
+  const spaStatus = await c.eval(page, `document.getElementById('spaStatus')?.textContent || ''`);
+  check(
+    'SPA pushState reports route change and waits for delayed async DOM render',
+    /Route changed:.*\/spa -> .*\/spa\/details\?id=42/.test(spaClick.content[0].text) && !!spaConfirmRef && spaStatus === 'confirmed',
+    `${spaClick.content[0].text} | find=${spaConfirmFind.content[0].text.slice(0, 60)} status=${spaStatus}`,
+  );
+
+  // ---- R1 Obstacles: non-semantic fixed backdrop + Shadow DOM cookie banner + cross-origin CMP iframe
+  await tool('navigate', { url: 'http://127.0.0.1:18999/obstacles' });
+  const obsTree = (await tool('read_page', { filter: 'interactive' })).content[0].text;
+  const obsDismiss = await tool('dismiss_popups', { prefer: 'close' });
+  const underRef = ((await tool('find', { query: 'Underlying Action' })).content[0].text.match(/\[ref=(e\d+)\]/) || [])[1];
+  if (underRef) await tool('click', { ref: underRef });
+  const obsCheck = await c.eval(page, `JSON.stringify({ ns: !!document.getElementById('nsBack'), cw: !!document.getElementById('cWall'), out: underOut.textContent })`);
+  check(
+    'non-semantic fixed backdrop + Shadow DOM cookie wall detected and dismissed cleanly',
+    /ACTIVE POPUP \/ MODAL DETECTED/.test(obsTree) && !obsDismiss.isError && obsCheck === '{"ns":false,"cw":false,"out":"clicked"}',
+    `${obsDismiss.content[0].text} | ${obsCheck}`,
+  );
+  await tool('navigate', { url: 'http://127.0.0.1:18999/obstacles-cmp' });
+  const cmpDismiss = await tool('dismiss_popups', { prefer: 'accept' });
+  const cmpCheck = await c.eval(page, `!document.getElementById('cmpFrame')`);
+  check(
+    'dismiss_popups closes cross-origin CMP iframe overlay',
+    !cmpDismiss.isError && /Accept All/.test(cmpDismiss.content[0].text) && !!cmpCheck,
+    cmpDismiss.content[0].text,
+  );
+
+  // ---- R1 Obstacles: native JS dialogs (alert, confirm, prompt) without hanging
+  await tool('navigate', { url: 'http://127.0.0.1:18999/dialogs' });
+  const dlgTree = (await tool('read_page', { filter: 'interactive' })).content[0].text;
+  const alertBtn = (dlgTree.match(/button "Trigger Alert"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const confirmBtn = (dlgTree.match(/button "Trigger Confirm"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const promptBtn = (dlgTree.match(/button "Trigger Prompt"[^\[]*\[ref=(e\d+)\]/) || [])[1];
+  const alertClick = await tool('click', { ref: alertBtn });
+  const dlgStatus = await tool('dialog', { action: 'status' });
+  const shotDuringDlg = await tool('screenshot', {});
+  const dlgAcc1 = await tool('dialog', { action: 'accept' });
+  await tool('click', { ref: confirmBtn });
+  await tool('dialog', { action: 'dismiss' });
+  await tool('click', { ref: promptBtn });
+  await tool('dialog', { action: 'accept', promptText: 'OmniUser' });
+  const dlgOut = await c.eval(page, `JSON.stringify({ c: confirmOut.textContent, p: promptOut.textContent })`);
+  check(
+    'native alert/confirm/prompt handled without hanging; screenshot fails fast while dialog open',
+    /\[DIALOG OPENED: alert "Hello alert"/.test(alertClick.content[0].text) &&
+      /Open alert dialog: "Hello alert"/.test(dlgStatus.content[0].text) &&
+      shotDuringDlg.isError && /dialog is open/i.test(shotDuringDlg.content[0].text) &&
+      !dlgAcc1.isError &&
+      dlgOut === '{"c":"false","p":"OmniUser"}',
+    `${alertClick.content[0].text} | ${dlgOut}`,
+  );
+
+  // ---- R1 Obstacles: login / 2FA / CAPTCHA handoff detection + no false positives
+  const loginRead = (await tool('navigate', { url: 'http://127.0.0.1:18999/login-gate' })).content[0].text;
+  const twoFaRead = (await tool('navigate', { url: 'http://127.0.0.1:18999/2fa-gate' })).content[0].text;
+  const capRead = (await tool('navigate', { url: 'http://127.0.0.1:18999/captcha-gate' })).content[0].text;
+  const normRead = (await tool('navigate', { url: 'http://127.0.0.1:18999/normal-header-signin' })).content[0].text;
+  check(
+    'login, 2FA, and CAPTCHA walls trigger HUMAN HANDOFF DETECTED without false positives on header sign-in',
+    /HUMAN HANDOFF DETECTED \(login\)/.test(loginRead) &&
+      /HUMAN HANDOFF DETECTED \(2fa\)/.test(twoFaRead) &&
+      /HUMAN HANDOFF DETECTED \(captcha\)/.test(capRead) &&
+      !/HUMAN HANDOFF DETECTED/.test(normRead),
+    JSON.stringify({
+      login: /HUMAN HANDOFF DETECTED \(login\)/.test(loginRead),
+      twoFa: /HUMAN HANDOFF DETECTED \(2fa\)/.test(twoFaRead),
+      captcha: /HUMAN HANDOFF DETECTED \(captcha\)/.test(capRead),
+      normalClean: !/HUMAN HANDOFF DETECTED/.test(normRead),
+    }),
+  );
+
+  // ---- R2/R3 Sidepanel API run: non-blocking guidanceQueue from sidepanel + in-page notch
+  await fetch('http://127.0.0.1:18999/log/reset');
+  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
+  await c.send('Page.reload', {}, panel);
+  await sleep(1200);
+  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
+  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
+  await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/feedback', active:true}).then(()=>1)`);
+  await sleep(800);
+  await c.eval(panel, `document.getElementById('input').value='Yönlendirme testi'; document.getElementById('sendBtn').click(); 1`);
+  const apiStarted = await waitFor(() => c.eval(panel, `document.getElementById('sendBtn').classList.contains('stop')`), 5000, 50);
+  await waitFor(
+    () =>
+      c.eval(
+        panel,
+        `chrome.scripting.executeScript({target:{tabId:${tabId}},world:'ISOLATED',func:()=>!!window.__omniOverlay?.fbIn}).then(r=>r[0]?.result)`,
+      ),
+    5000,
+    50,
+  );
+  // Submit non-blocking guidance from sidepanel (#input + Enter) AND from in-page notch (fbIn + fbSend)
+  const guideUiCheck = await c.eval(
+    panel,
+    `(() => {
+      const inp = document.getElementById('input');
+      inp.value = 'Panel yönlendirmesi';
+      inp.dispatchEvent(new Event('input', { bubbles: true }));
+      const btnVisible = !document.getElementById('guideBtn').classList.contains('hidden');
+      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
+      return { btnVisible, stillRunning: document.getElementById('sendBtn').classList.contains('stop') };
+    })()`,
+  );
+  const notchApiCheck = await c.eval(
+    panel,
+    `chrome.scripting.executeScript({
+      target: { tabId: ${tabId} },
+      world: 'ISOLATED',
+      func: () => {
+        const o = window.__omniOverlay;
+        if (!o?.fbIn) return { ok: false };
+        o.fbIn.value = 'Notch yönlendirmesi';
+        o.fbIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
+        o.fbSend.click();
+        return { ok: true };
+      }
+    }).then(r => r[0]?.result)`,
+  );
+  const hostKeysAfterNotch = await c.eval(page, `document.getElementById('hostKeyLog')?.textContent || ''`);
+  const guidanceDone = await waitFor(() => c.eval(panel, `document.body.innerText.includes('GUIDANCE_OK') && !document.getElementById('sendBtn').classList.contains('stop')`), 20000);
+  check(
+    'sidepanel API run accepts non-blocking guidance from sidepanel and in-page notch without stopping',
+    !!apiStarted && guideUiCheck.btnVisible && guideUiCheck.stillRunning && notchApiCheck?.ok && hostKeysAfterNotch === '' && !!guidanceDone,
+    JSON.stringify({ guideUiCheck, notchApiCheck, hostKeysAfterNotch, guidanceDone: !!guidanceDone }),
+  );
+  await tool('navigate', { url: 'http://127.0.0.1:18999/page' });
 
   // ---- MCP bridge: real MCP stdio client -> server.js -> extension -> page
   const token = require('child_process').execFileSync('node', [MCP, 'token']).toString().trim();
   await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.mcp={enabled:true,url:'ws://127.0.0.1:17399/extension',token:${JSON.stringify(token)},label:'E2E Chrome'}; return chrome.storage.local.set({settings})}).then(()=>chrome.runtime.sendMessage({type:'settings-changed'}))`);
   const mcp = spawn('node', [MCP], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OMNI_PORT: '17399' } });
+  mcpProcs.push(mcp);
   let mcpErr = '';
   mcp.stderr.on('data', (d) => (mcpErr += d));
   let out = '';
@@ -285,11 +662,11 @@ async function waitFor(fn, timeout = 20000, step = 250) {
       waiters.set(id, res);
       mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
-  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'e2e', version: '1' } });
+  const init = await rpc('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: { name: 'antigravity', version: '1' } });
   check('MCP initialize', init.result?.serverInfo?.name === 'omni-browser-agent');
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   const list = await rpc('tools/list', {});
-  check('MCP tools/list', list.result?.tools?.length === 20, `${list.result?.tools?.length} tools`);
+  check('MCP tools/list', list.result?.tools?.length === 35, `${list.result?.tools?.length} tools`);
   const connected = await waitFor(async () => {
     const r = await rpc('tools/call', { name: 'browsers_list', arguments: {} });
     return /E2E Chrome/.test(r.result.content[0].text) && r;
@@ -297,8 +674,11 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('extension connected to MCP broker', !!connected, connected ? connected.result.content[0].text : mcpErr);
   const fr = await rpc('tools/call', { name: 'find', arguments: { query: 'Artır', tabId } });
   check('MCP tools/call find', /button "Artır"/.test(fr.result?.content?.[0]?.text || ''), fr.result?.content?.[0]?.text);
+  await sleep(250);
+  const extDockText = await c.eval(panel, `document.getElementById('extAgentDock')?.innerText || ''`);
+  check('Antigravity MCP calls sync live to Chrome side panel dock', /Antigravity/.test(extDockText), extDockText.replace(/\n/g, ' | ').slice(0, 140));
   const gMcp = await groupOf(tabId);
-  check('MCP client work is shown in an Omni tab group too', /^Omni/.test(gMcp?.title || ''), JSON.stringify(gMcp));
+  check('MCP client work is shown in a tab group too', !!gMcp?.title, JSON.stringify(gMcp));
   const sr = await rpc('tools/call', { name: 'screenshot', arguments: { tabId } });
   check('MCP screenshot returns image content', sr.result?.content?.some((x) => x.type === 'image' && x.mimeType === 'image/jpeg'));
   // HTTP API
@@ -312,6 +692,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('HTTP rejects web origins', web.status === 403);
   // second MCP process relays through the first
   const mcp2 = spawn('node', [MCP], { stdio: ['pipe', 'pipe', 'pipe'], env: { ...process.env, OMNI_PORT: '17399' } });
+  mcpProcs.push(mcp2);
   let out2 = '';
   const relayOk = await new Promise((res) => {
     mcp2.stdout.on('data', (d) => {
@@ -325,6 +706,219 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('second MCP client relays via broker', relayOk);
   const badge = await c.eval(panel, `chrome.runtime.sendMessage({type:'bridge-status'}).then(s=>s.state+' '+s.activity.length)`);
   check('panel sees bridge status + activity', /^on [1-9]/.test(badge), badge);
+
+  // ---- R2/R3 MCP Bi-directional Feedback, Pause/Resume, Handoff Done, Stop, and No-VDS check
+  await rpc('tools/call', { name: 'navigate', arguments: { url: 'http://127.0.0.1:18999/feedback', tabId } });
+  await rpc('tools/call', { name: 'read_page', arguments: { filter: 'interactive', tabId } });
+  await waitFor(() => c.eval(panel, `!!document.getElementById('extFeedbackInput')`), 5000, 100);
+  await waitFor(
+    () =>
+      c.eval(
+        panel,
+        `chrome.scripting.executeScript({target:{tabId:${tabId}},world:'ISOLATED',func:()=>!!window.__omniOverlay?.fbIn}).then(r=>r[0]?.result)`,
+      ),
+    5000,
+    100,
+  );
+  // Submit from sidepanel dock + in-page notch (verifying stopPropagation on notch input)
+  await c.eval(panel, `document.getElementById('extFeedbackInput').value='Sidepanel MCP feedback'; document.getElementById('extFeedbackSend').click(); 1`);
+  await c.eval(
+    panel,
+    `chrome.scripting.executeScript({
+      target: { tabId: ${tabId} },
+      world: 'ISOLATED',
+      func: () => {
+        const o = window.__omniOverlay;
+        o.fbIn.value = 'Notch MCP feedback';
+        o.fbIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', bubbles: true }));
+        o.fbSend.click();
+        return 1;
+      }
+    })`,
+  );
+  const fbNoticeVisible = await waitFor(
+    () =>
+      c.eval(
+        panel,
+        `chrome.scripting.executeScript({
+          target: { tabId: ${tabId} },
+          world: 'ISOLATED',
+          func: () => {
+            const n = window.__omniOverlay?.fbNotice;
+            return !!n && n.classList.contains('on') && getComputedStyle(n).display !== 'none' && !!n.textContent.trim();
+          }
+        }).then(r => r[0]?.result)`,
+      ),
+    2000,
+    50,
+  );
+  await sleep(150);
+  const hostKeysMcp = await c.eval(page, `document.getElementById('hostKeyLog')?.textContent || ''`);
+  const nextMcpRes = await rpc('tools/call', { name: 'get_page_text', arguments: { tabId } });
+  const fbDeliveredNotice = await waitFor(
+    () =>
+      c.eval(
+        panel,
+        `chrome.scripting.executeScript({
+          target: { tabId: ${tabId} },
+          world: 'ISOLATED',
+          func: () => {
+            const n = window.__omniOverlay?.fbNotice;
+            return !!n && n.classList.contains('on') && getComputedStyle(n).display !== 'none' && !!n.textContent.trim();
+          }
+        }).then(r => r[0]?.result)`,
+      ),
+    2000,
+    50,
+  );
+  const nextMcpAllText = (nextMcpRes.result?.content || []).map((x) => x.text).join('\n');
+  const idxPanelFb = nextMcpAllText.indexOf('Sidepanel MCP feedback');
+  const idxNotchFb = nextMcpAllText.indexOf('Notch MCP feedback');
+  check(
+    'sidepanel + in-page notch feedback delivered FIFO to MCP agent without stopping execution',
+    hostKeysMcp === '' && /\[USER FEEDBACK QUEUE — 2 message\(s\)/.test(nextMcpAllText) && idxPanelFb !== -1 && idxNotchFb > idxPanelFb,
+    `hostKeys="${hostKeysMcp}"`,
+  );
+  check('in-page notch .fb-notice.on becomes visible on feedback submit and delivery', !!fbNoticeVisible && !!fbDeliveredNotice, JSON.stringify({ fbNoticeVisible: !!fbNoticeVisible, fbDeliveredNotice: !!fbDeliveredNotice }));
+
+  // Explicit Pause & Resume from in-page notch / panel
+  await c.eval(
+    panel,
+    `chrome.scripting.executeScript({target:{tabId:${tabId}},world:'ISOLATED',func:()=>{window.__omniOverlay.pauseBtn.click(); return 1;}})`,
+  );
+  await sleep(250);
+  const pausedStatus = await rpc('tools/call', { name: 'agent_status', arguments: {} });
+  const pausedStTxt = (pausedStatus.result?.content || []).map((x) => x.text).join('\n');
+  let resumedAfterHold = false;
+  const heldToolPromise = rpc('tools/call', { name: 'get_page_text', arguments: { tabId } }).then((res) => ({ res, resumedAfterHold }));
+  await sleep(400);
+  resumedAfterHold = true;
+  await c.eval(
+    panel,
+    `chrome.scripting.executeScript({target:{tabId:${tabId}},world:'ISOLATED',func:()=>{window.__omniOverlay.pauseBtn.click(); return 1;}})`,
+  );
+  const heldOut = await heldToolPromise;
+  check(
+    'explicit Pause holds MCP tool execution and reports paused status until Resume',
+    /State:\s*paused/i.test(pausedStTxt) && heldOut.resumedAfterHold && !heldOut.res.result?.isError,
+    pausedStTxt.split('\n').slice(0, 3).join(' | '),
+  );
+
+  // Handoff detection + handoff_done resume flow
+  await rpc('tools/call', { name: 'navigate', arguments: { url: 'http://127.0.0.1:18999/captcha-gate', tabId } });
+  await rpc('tools/call', { name: 'read_page', arguments: { tabId } });
+  const handoffBtnReady = await waitFor(() => c.eval(panel, `!!document.getElementById('extHandoffDoneBtn')`), 5000, 100);
+  const handoffStatus = await rpc('tools/call', { name: 'agent_status', arguments: {} });
+  const handoffStTxt = (handoffStatus.result?.content || []).map((x) => x.text).join('\n');
+  await c.eval(panel, `document.getElementById('extHandoffDoneBtn').click(); 1`);
+  await sleep(200);
+  const postHandoffStatus = await rpc('tools/call', { name: 'agent_status', arguments: {} });
+  const postHandoffTxt = (postHandoffStatus.result?.content || []).map((x) => x.text).join('\n');
+  check(
+    'handoff state surfaces in dock/agent_status and handoff_done resumes cleanly with feedback',
+    !!handoffBtnReady && /State:\s*handoff/i.test(handoffStTxt) && /State:\s*running/i.test(postHandoffTxt) && /Completed manual handoff/i.test(postHandoffTxt),
+    handoffStTxt.split('\n').slice(0, 4).join(' | '),
+  );
+
+  // Explicit Stop aborts/latches MCP client without silent restart, then tabs_create clears for new task
+  await c.eval(panel, `document.getElementById('extStopBtn').click(); 1`);
+  await sleep(200);
+  const stoppedRes = await rpc('tools/call', { name: 'get_page_text', arguments: { tabId } });
+  const newTaskAfterStop = await rpc('tools/call', { name: 'tabs_create', arguments: { url: 'http://127.0.0.1:18999/page' } });
+  const reopenedTabId = +((newTaskAfterStop.result?.content?.[0]?.text?.match(/tab (\d+)/) || [])[1] || 0);
+  if (reopenedTabId && reopenedTabId !== tabId) await c.eval(panel, `chrome.tabs.remove(${reopenedTabId}).catch(()=>1)`);
+  check(
+    'explicit Stop returns [STOPPED BY USER] without silent restart; tabs_create recovers cleanly',
+    stoppedRes.result?.isError === true && /\[STOPPED BY USER\]/.test(stoppedRes.result?.content?.[0]?.text || '') && !newTaskAfterStop.result?.isError,
+    stoppedRes.result?.content?.[0]?.text,
+  );
+
+  // Verify NO VDS live video streaming APIs exist anywhere in the extension
+  const extFiles = [
+    path.join(EXT, 'manifest.json'),
+    path.join(EXT, 'background.js'),
+    path.join(EXT, 'sidepanel.js'),
+    ...fs.readdirSync(path.join(EXT, 'lib')).map((f) => path.join(EXT, 'lib', f)),
+  ];
+  const vdsHits = extFiles.filter((fp) => /\b(tabCapture|desktopCapture|MediaRecorder|startScreencast|RTCPeerConnection|vds)\b/i.test(fs.readFileSync(fp, 'utf8')));
+  check('no VDS live video streaming APIs exist in extension', vdsHits.length === 0, vdsHits.join(', '));
+
+  // Regression: setup.html/setup.js profile creation & ensurePanelGroup does NOT group setup.html into Omni
+  const setupTabCheck = await c.eval(
+    panel,
+    `chrome.tabs.query({ url: 'chrome-extension://' + chrome.runtime.id + '/setup.html' }).then(ts => ts[0] ? { id: ts[0].id, groupId: ts[0].groupId } : null)`,
+  );
+  const setupProfileCheck = await c.eval(
+    panel,
+    `(async () => {
+      const { newLocalProfile, newProfile } = await import('./lib/storage.js');
+      const lp = newLocalProfile({ id: 'claude-code', name: 'Claude Code', models: ['sonnet', 'default'] });
+      const ap = newProfile('ollama');
+      ap.model = 'llama3.3';
+      return { lpOk: lp.kind === 'local' && lp.agent === 'claude-code' && lp.model === 'sonnet', apOk: ap.preset === 'ollama' && ap.model === 'llama3.3' };
+    })()`,
+  );
+  check(
+    'setup.html is excluded from Omni tab group and setup profile builders preserve model',
+    !!setupTabCheck && setupTabCheck.groupId === -1 && setupProfileCheck.lpOk && setupProfileCheck.apOk,
+    JSON.stringify({ setupTabCheck, setupProfileCheck }),
+  );
+
+  // Regression: geminiSchema preserves sibling properties & single-variant oneOf required, and hud.waitingForYou resolves in en & tr
+  let gemDecls = null;
+  const gemSrv = http.createServer((req, res) => {
+    let b = '';
+    req.on('data', (d) => (b += d));
+    req.on('end', () => {
+      try {
+        gemDecls = JSON.parse(b)?.tools?.[0]?.functionDeclarations || null;
+      } catch {}
+      res.writeHead(200, { 'content-type': 'text/event-stream' });
+      res.end('data: {"candidates":[{"content":{"parts":[{"text":"OK"}]},"finishReason":"STOP"}]}\n\n');
+    });
+  });
+  await new Promise((r) => gemSrv.listen(0, '127.0.0.1', r));
+  const gemPort = gemSrv.address().port;
+  await c.eval(
+    panel,
+    `(async () => {
+      const { streamChat } = await import('./lib/providers.js');
+      const { TOOL_DEFS } = await import('./lib/tool-defs.js');
+      const formTool = TOOL_DEFS.find(t => t.name === 'form_input');
+      const tools = [
+        { name: 'sibling_props', description: 't1', input_schema: { type: 'object', properties: { a: { type: 'string' } }, oneOf: [{ required: ['a'] }] } },
+        { name: 'single_oneof', description: 't2', input_schema: { oneOf: [{ type: 'object', properties: { x: { type: 'string' } }, required: ['x'] }] } },
+        { name: 'form_input_check', description: 't3', input_schema: formTool.input_schema }
+      ];
+      await streamChat({
+        profile: { kind: 'gemini', baseUrl: 'http://127.0.0.1:${gemPort}', apiKey: 'x', model: 'gemini-2.5-flash', thinking: 'off' },
+        system: 'sys',
+        messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+        tools,
+        emit: () => {},
+      });
+    })()`,
+  );
+  gemSrv.close();
+  const gem1 = gemDecls?.find((x) => x.name === 'sibling_props')?.parameters;
+  const gem2 = gemDecls?.find((x) => x.name === 'single_oneof')?.parameters;
+  const gem3 = gemDecls?.find((x) => x.name === 'form_input_check')?.parameters?.properties?.value;
+  const i18nHud = await c.eval(
+    panel,
+    `(async () => {
+      const { t, setLang, getLang } = await import('./lib/i18n.js');
+      const prev = getLang();
+      setLang('en'); const en = t('hud.waitingForYou');
+      setLang('tr'); const tr = t('hud.waitingForYou');
+      setLang(prev);
+      return { en, tr };
+    })()`,
+  );
+  check(
+    'geminiSchema preserves sibling properties + single-variant oneOf required, and hud.waitingForYou resolves in en & tr',
+    !!gem1?.properties?.a && !!gem2?.properties?.x && Array.isArray(gem2?.required) && gem2.required.includes('x') && gem3?.type === 'string' && !gem3?.anyOf && i18nHud.en === 'Waiting for you' && i18nHud.tr === 'Seni bekliyor',
+    JSON.stringify({ gem1, gem2, gem3, i18nHud }),
+  );
 
   // Language: English by default in this (en-US) Chrome, Turkish when chosen, then back.
   const langOf = () => c.eval(panel, `[document.querySelector('[data-i18n="set.title"]').textContent, document.getElementById('input').placeholder.slice(0, 12), document.documentElement.lang].join('|')`);
@@ -356,8 +950,11 @@ async function waitFor(fn, timeout = 20000, step = 250) {
 
   const failed = results.filter((r) => !r.ok).length;
   console.log(`\n${results.length - failed}/${results.length} passed`);
-  c.proc.kill();
+  cleanup();
   process.exit(failed ? 1 : 0);
+  } finally {
+    cleanup();
+  }
 })().catch((e) => {
   console.error('FATAL', e);
   process.exit(2);

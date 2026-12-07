@@ -35,13 +35,16 @@
     </header>
 
     <main id="chat" class="chat">
+      <div id="extAgentDock" class="ext-dock hidden"></div>
       <div id="messages" class="messages"></div>
     </main>
 
     <footer class="composer-wrap">
+      <div id="activeRunsBar" class="runs-bar hidden"></div>
       <div id="tabChip" class="tab-chip">
         <img id="tabFavicon" alt="" />
         <span id="tabTitle">—</span>
+        <button id="bindTabBtn" class="bind-tab-btn hidden" type="button" data-i18n="tab.bind"></button>
       </div>
       <div class="composer">
         <div id="attachments" class="attachments"></div>
@@ -51,16 +54,22 @@
             <button class="chip-btn" id="shotBtn" data-i18n-title="btn.shot">
               <svg viewBox="0 0 24 24"><path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/></svg>
             </button>
+            <button class="chip-btn" id="micBtn" data-i18n-title="btn.mic">
+              <svg viewBox="0 0 24 24"><rect x="9" y="3" width="6" height="11" rx="3"/><path d="M5 11a7 7 0 0 0 14 0M12 18v3M9 21h6"/></svg>
+            </button>
             <select id="modeSelect" class="mode-select" data-i18n-title="mode.title">
               <option value="risky" data-i18n="mode.risky"></option>
               <option value="ask" data-i18n="mode.ask"></option>
               <option value="auto" data-i18n="mode.auto"></option>
             </select>
           </div>
-          <button id="sendBtn" class="send-btn" data-i18n-title="btn.send">
-            <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
-            <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
-          </button>
+          <div class="right">
+            <button id="guideBtn" class="guide-btn hidden" type="button" data-i18n="fb.guide" data-i18n-title="fb.panelPlaceholder"></button>
+            <button id="sendBtn" class="send-btn" data-i18n-title="btn.send">
+              <svg class="i-send" viewBox="0 0 24 24"><path d="M12 19V5M5 12l7-7 7 7"/></svg>
+              <svg class="i-stop" viewBox="0 0 24 24"><rect x="7" y="7" width="10" height="10" rx="2"/></svg>
+            </button>
+          </div>
         </div>
       </div>
     </footer>
@@ -93,6 +102,7 @@
           <label class="check"><input type="checkbox" id="setHumanPace" /> <span data-i18n="set.humanPace"></span></label>
           <label class="check"><input type="checkbox" id="setWorkInBackground" /> <span data-i18n="set.workInBackground"></span></label>
           <label class="check"><input type="checkbox" id="setGroupTabs" /> <span data-i18n="set.groupTabs"></span></label>
+          <label class="check"><input type="checkbox" id="setCollapseDone" /> <span data-i18n="set.collapseDone"></span></label>
           <div class="cap-title" data-i18n="set.connected"></div>
           <div id="browserList" class="browser-list"></div>
         </section>

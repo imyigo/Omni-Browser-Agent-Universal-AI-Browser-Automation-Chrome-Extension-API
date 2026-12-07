@@ -6,6 +6,7 @@ export const TOOL_DEFS = [
   {
     name: 'read_page',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'Read the current page as an accessibility-style tree. Every element gets a stable ref like "e12" that other tools (click, type, form_input, hover, scroll) accept. Use filter "interactive" to list only clickable/typable elements (cheaper). Prefer this over screenshots for understanding structure and text.',
     input_schema: {
@@ -20,6 +21,7 @@ export const TOOL_DEFS = [
   {
     name: 'find',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'Find elements on the page whose role, label or text contains the query (case-insensitive). Returns up to 25 matches with refs. Example: find({query: "sign in"}).',
     input_schema: {
@@ -34,6 +36,7 @@ export const TOOL_DEFS = [
   {
     name: 'get_page_text',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Get the readable text content of the page (main/article content first). Good for reading articles, emails and documents.',
     input_schema: {
       type: 'object',
@@ -46,6 +49,7 @@ export const TOOL_DEFS = [
   {
     name: 'screenshot',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'Take a screenshot of the visible part of the tab (activates the tab if needed). Image pixel coordinates are what click/hover/scroll accept in "coordinate".',
     input_schema: {
@@ -56,6 +60,7 @@ export const TOOL_DEFS = [
   {
     name: 'click',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description:
       'Click an element. Give either "ref" (from read_page/find, preferred) or "coordinate" [x, y] in screenshot pixels. Uses real (trusted) mouse events.',
     input_schema: {
@@ -73,6 +78,7 @@ export const TOOL_DEFS = [
   {
     name: 'type',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description:
       'Type text. If "ref" is given the element is focused (clicked) first; set clear=true to replace existing content. Without ref, types into the currently focused element. Does not press Enter; use the key tool for that.',
     input_schema: {
@@ -89,6 +95,7 @@ export const TOOL_DEFS = [
   {
     name: 'key',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description:
       'Press keys or shortcuts. Space-separated sequence, "+" for combos. Examples: "Enter", "Tab Tab Enter", "ctrl+a", "shift+Tab", "Escape", "ArrowDown".',
     input_schema: {
@@ -104,13 +111,17 @@ export const TOOL_DEFS = [
   {
     name: 'form_input',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'Set the value of a form control by ref: text inputs, textareas, selects (option value or visible text), checkboxes/radios (true/false), contenteditable. Fires input/change events (works with React/Vue).',
     input_schema: {
       type: 'object',
       properties: {
         ref: { type: 'string' },
-        value: { description: 'String, number or boolean.', type: ['string', 'number', 'boolean'] },
+        value: {
+          description: 'String, number or boolean.',
+          anyOf: [{ type: 'string' }, { type: 'number' }, { type: 'boolean' }],
+        },
         tabId: { type: 'integer' },
       },
       required: ['ref', 'value'],
@@ -119,6 +130,7 @@ export const TOOL_DEFS = [
   {
     name: 'scroll',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description: 'Scroll the page (or the element under the point). Or give "ref" to scroll that element into view.',
     input_schema: {
       type: 'object',
@@ -134,6 +146,7 @@ export const TOOL_DEFS = [
   {
     name: 'hover',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Move the mouse over an element (ref) or point (coordinate) to reveal menus/tooltips.',
     input_schema: {
       type: 'object',
@@ -147,6 +160,7 @@ export const TOOL_DEFS = [
   {
     name: 'navigate',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description: 'Go to a URL in the tab, or "back", "forward", "reload". Waits for the page to load.',
     input_schema: {
       type: 'object',
@@ -160,31 +174,43 @@ export const TOOL_DEFS = [
   {
     name: 'tabs_list',
     risk: 'read',
-    description: 'List open tabs (id, title, url) in all normal windows. Marks your working tab (>) and the tab the user is looking at (*).',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: 'List open tabs (id, group, title, url, pinned/muted/audible) in all normal windows. Marks your working tab (>) and the tab the user is looking at (*).',
     input_schema: { type: 'object', properties: {} },
   },
   {
     name: 'tabs_create',
     risk: 'action',
-    description: 'Open a new tab (optionally with a URL) and make it your working tab that later tools use. It opens in the background, in your Omni tab group, so the user is not interrupted.',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    description:
+      'Open or reuse a tab for a task (optionally with a URL) and make it your working tab inside a task-specific Chrome tab group. If a tab already exists for that task or URL, it reuses that existing tab instead of opening a duplicate on top of it (unless force_new=true).',
     input_schema: {
       type: 'object',
-      properties: { url: { type: 'string' } },
+      properties: {
+        url: { type: 'string', description: 'URL to open (https:// added if missing).' },
+        task: { type: 'string', description: 'Short task name for the task-specific tab group (e.g. "YouTube", "Flight search").' },
+        force_new: { type: 'boolean', description: 'Default false. Set true only if you explicitly need a second tab for the same task/URL.' },
+      },
     },
   },
   {
     name: 'tabs_switch',
     risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Make a tab (by id) your working tab so later tools act on it. Works in the background: the user\'s current tab is not changed.',
     input_schema: {
       type: 'object',
-      properties: { tabId: { type: 'integer' } },
+      properties: {
+        tabId: { type: 'integer' },
+        task: { type: 'string', description: 'Optional task name to bind/label the tab group.' },
+      },
       required: ['tabId'],
     },
   },
   {
     name: 'tabs_close',
     risk: 'danger',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
     description: 'Close a tab by id.',
     input_schema: {
       type: 'object',
@@ -193,8 +219,245 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'tab_manage',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Control Chrome tab properties: pin, unpin, mute, unmute, duplicate, reload (with optional bypassCache), move (index/windowId), zoom (zoomFactor 0.25-5.0), or print_pdf (returns PDF base64/size info).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['pin', 'unpin', 'mute', 'unmute', 'duplicate', 'reload', 'move', 'zoom', 'print_pdf'] },
+        tabId: { type: 'integer' },
+        index: { type: 'integer', description: 'Target tab index for move.' },
+        windowId: { type: 'integer', description: 'Target windowId for move.' },
+        zoomFactor: { type: 'number', description: 'Zoom factor for zoom (e.g. 1.0, 1.25, 0.8).' },
+        bypassCache: { type: 'boolean', description: 'Hard reload bypassing cache.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'tab_groups',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Manage Chrome tab groups: list all groups, create a group, update title/color/collapsed, ungroup tabs, or set_task to name/bind the current task\'s tab group.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'create', 'update', 'ungroup', 'set_task'] },
+        groupId: { type: 'integer' },
+        tabIds: { type: 'array', items: { type: 'integer' }, description: 'Tab IDs to group or ungroup.' },
+        title: { type: 'string', description: 'Group title or task name.' },
+        color: { type: 'string', enum: ['grey', 'blue', 'red', 'yellow', 'green', 'pink', 'purple', 'cyan', 'orange'] },
+        collapsed: { type: 'boolean' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'windows',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    description: 'Manage Chrome browser windows: list windows, create a new window (normal/incognito), focus, update (state: normal/minimized/maximized/fullscreen, width/height/left/top), or close.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'create', 'focus', 'update', 'close'] },
+        windowId: { type: 'integer' },
+        url: { type: 'string', description: 'Initial URL for create.' },
+        incognito: { type: 'boolean', description: 'Open incognito window for create.' },
+        state: { type: 'string', enum: ['normal', 'minimized', 'maximized', 'fullscreen'] },
+        width: { type: 'integer' },
+        height: { type: 'integer' },
+        left: { type: 'integer' },
+        top: { type: 'integer' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'bookmarks',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    description: 'Use Chrome bookmarks: search, list tree, recent bookmarks, create a bookmark/folder, update title/url, or remove.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'tree', 'recent', 'create', 'update', 'remove'] },
+        query: { type: 'string' },
+        id: { type: 'string' },
+        parentId: { type: 'string' },
+        title: { type: 'string' },
+        url: { type: 'string' },
+        limit: { type: 'integer', description: 'Max items to return (default 30).' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'history',
+    risk: 'read',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    description: 'Search Chrome browsing history, list top_sites, or delete_url from history.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['search', 'top_sites', 'delete_url'] },
+        query: { type: 'string', description: 'Search text (empty string returns most recent).' },
+        maxResults: { type: 'integer', description: 'Default 30.' },
+        days: { type: 'number', description: 'How many days back to search (default 30).' },
+        url: { type: 'string', description: 'URL for delete_url.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'downloads',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
+    description: 'Manage Chrome downloads: list recent downloads, download a URL, pause, resume, cancel, open a finished file, or show in folder.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'download', 'pause', 'resume', 'cancel', 'open', 'show'] },
+        url: { type: 'string' },
+        filename: { type: 'string', description: 'Optional relative filename for download.' },
+        downloadId: { type: 'integer' },
+        query: { type: 'string' },
+        limit: { type: 'integer', description: 'Default 20.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'sessions',
+    risk: 'read',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'List recently closed Chrome tabs/windows ("recent") or restore one by sessionId ("restore", or omits sessionId to restore the most recent).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['recent', 'restore'] },
+        sessionId: { type: 'string' },
+        limit: { type: 'integer', description: 'Default 15.' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'cookies',
+    risk: 'danger',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: false },
+    description: 'Inspect or modify Chrome cookies for a URL/domain: list, get, set, or remove.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['list', 'get', 'set', 'remove'] },
+        url: { type: 'string', description: 'Page URL (defaults to current working tab URL).' },
+        domain: { type: 'string' },
+        name: { type: 'string' },
+        value: { type: 'string' },
+        path: { type: 'string' },
+        secure: { type: 'boolean' },
+        httpOnly: { type: 'boolean' },
+        expirationDate: { type: 'number' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'drag',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Drag and drop from a source element/coordinate to a target element/coordinate using real mouse events.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        from_ref: { type: 'string' },
+        from_coordinate: { type: 'array', items: { type: 'number' } },
+        to_ref: { type: 'string' },
+        to_coordinate: { type: 'array', items: { type: 'number' } },
+        tabId: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'dialog',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Accept or dismiss a JavaScript browser dialog (alert, confirm, prompt, beforeunload) on the tab, or check if one is open.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        action: { type: 'string', enum: ['accept', 'dismiss', 'status'] },
+        promptText: { type: 'string', description: 'Text to enter if it is a prompt() dialog.' },
+        tabId: { type: 'integer' },
+      },
+      required: ['action'],
+    },
+  },
+  {
+    name: 'dismiss_popups',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: 'Detect and automatically dismiss blocking popups, modals, newsletter overlays, or cookie consent banners on the page (clicks visible close/accept/reject/skip buttons or presses Escape).',
+    input_schema: {
+      type: 'object',
+      properties: {
+        prefer: { type: 'string', enum: ['close', 'accept', 'reject'], description: 'Preference for cookie/consent banners (default "close" — closes popups or rejects/accepts cookie banners).' },
+        tabId: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'read_network',
+    risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    description: 'Read network requests and HTTP responses captured from the tab since the agent attached to it. First call starts capturing.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        only_errors: { type: 'boolean', description: 'Show only failed or >= 400 status requests.' },
+        pattern: { type: 'string', description: 'URL substring filter.' },
+        limit: { type: 'integer', description: 'Default 50.' },
+        clear: { type: 'boolean', description: 'Clear buffer after reading.' },
+        tabId: { type: 'integer' },
+      },
+    },
+  },
+  {
+    name: 'upload_file',
+    risk: 'action',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Upload one or more local files to an <input type="file"> element identified by ref.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string', description: 'Element ref of the file input.' },
+        files: { type: 'array', items: { type: 'string' }, description: 'Absolute local file paths to attach.' },
+        tabId: { type: 'integer' },
+      },
+      required: ['ref', 'files'],
+    },
+  },
+  {
+    name: 'notify',
+    risk: 'read',
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description: 'Show a Chrome desktop notification to the user.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        message: { type: 'string' },
+      },
+      required: ['message'],
+    },
+  },
+  {
     name: 'javascript',
     risk: 'danger',
+    annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
     description:
       'Run JavaScript in the page (main world) and return the value of the last expression (JSON-serialised). Top-level await works. Use for reading data that other tools cannot reach; avoid using it to perform actions.',
     input_schema: {
@@ -209,6 +472,7 @@ export const TOOL_DEFS = [
   {
     name: 'read_console',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
       'Read console messages and uncaught errors captured from the tab since the agent attached to it. First call starts capturing.',
     input_schema: {
@@ -225,6 +489,7 @@ export const TOOL_DEFS = [
   {
     name: 'wait',
     risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description: 'Wait N seconds (max 30) for the page to settle.',
     input_schema: {
       type: 'object',

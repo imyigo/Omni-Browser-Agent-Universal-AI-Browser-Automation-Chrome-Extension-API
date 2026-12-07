@@ -78,9 +78,24 @@ const ICONS = {
   tabs_create: '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M12 10v6M9 13h6"/>',
   tabs_switch: '<path d="M7 7h11l-3-3M17 17H6l3 3"/>',
   tabs_close: '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M9.5 10.5l5 5M14.5 10.5l-5 5"/>',
+  tab_manage: '<rect x="3" y="5" width="18" height="15" rx="2"/><path d="M8 12h8M12 9v6"/>',
+  tab_groups: '<rect x="3" y="6" width="8" height="12" rx="2"/><rect x="13" y="6" width="8" height="12" rx="2"/>',
+  windows: '<rect x="3" y="4" width="14" height="12" rx="2"/><path d="M7 20h12a2 2 0 0 0 2-2V8"/>',
+  bookmarks: '<path d="M6 4h12v17l-6-4-6 4z"/>',
+  history: '<path d="M3 12a9 9 0 1 0 3-6.7L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l3 2"/>',
+  downloads: '<path d="M12 4v11M7 11l5 5 5-5M5 20h14"/>',
+  sessions: '<path d="M9 14L4 9l5-5"/><path d="M20 20v-7a4 4 0 0 0-4-4H4"/>',
+  cookies: '<circle cx="12" cy="12" r="9"/><circle cx="9" cy="10" r="1"/><circle cx="15" cy="9" r="1"/><circle cx="14" cy="15" r="1"/>',
+  drag: '<path d="M5 9l-3 3 3 3M9 5l3-3 3 3M15 19l-3 3-3-3M19 9l3 3-3 3M2 12h20M12 2v20"/>',
+  dialog: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M8 10h8M8 14h5"/>',
+  dismiss_popups: '<rect x="3" y="5" width="18" height="14" rx="2"/><path d="M9.5 9.5l5 5M14.5 9.5l-5 5"/>',
+  read_network: '<path d="M4 17l4-4 4 4 8-8"/><path d="M16 9h4v4"/>',
+  upload_file: '<path d="M12 16V5M7 10l5-5 5 5M5 20h14"/>',
+  notify: '<path d="M18 8a6 6 0 1 0-12 0c0 7-3 9-3 9h18s-3-2-3-9"/><path d="M10 21h4"/>',
   javascript: '<path d="M8 8l-4 4 4 4M16 8l4 4-4 4"/>',
   read_console: '<rect x="3" y="4" width="18" height="16" rx="2"/><path d="M7 9l3 3-3 3M12 15h5"/>',
   wait: '<circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/>',
+  agent_status: '<circle cx="12" cy="12" r="9"/><path d="M12 8v4l3 2"/>',
 };
 const svg = (p) => `<svg viewBox="0 0 24 24">${p}</svg>`;
 
@@ -112,12 +127,27 @@ function toolLabel(call) {
     case 'hover': return [t('tool.hover'), target];
     case 'navigate': return [t('tool.navigate'), ['back', 'forward', 'reload'].includes(i.url) ? i.url : host(i.url || '')];
     case 'tabs_list': return [t('tool.tabs_list'), ''];
-    case 'tabs_create': return [t('tool.tabs_create'), i.url ? host(i.url) : ''];
+    case 'tabs_create': return [t('tool.tabs_create'), [i.task, i.url ? host(i.url) : ''].filter(Boolean).join(' · ')];
     case 'tabs_switch': return [t('tool.tabs_switch'), `#${i.tabId}`];
     case 'tabs_close': return [t('tool.tabs_close'), `#${i.tabId}`];
+    case 'tab_manage': return [t('tool.tab_manage'), i.action || ''];
+    case 'tab_groups': return [t('tool.tab_groups'), [i.action, i.title].filter(Boolean).join(' · ')];
+    case 'windows': return [t('tool.windows'), i.action || ''];
+    case 'bookmarks': return [t('tool.bookmarks'), [i.action, i.query || i.title].filter(Boolean).join(' · ')];
+    case 'history': return [t('tool.history'), [i.action, i.query].filter(Boolean).join(' · ')];
+    case 'downloads': return [t('tool.downloads'), i.action || ''];
+    case 'sessions': return [t('tool.sessions'), i.action || ''];
+    case 'cookies': return [t('tool.cookies'), [i.action, i.name || i.domain].filter(Boolean).join(' · ')];
+    case 'drag': return [t('tool.drag'), `${i.from_ref || ''} → ${i.to_ref || ''}`.trim()];
+    case 'dialog': return [t('tool.dialog'), i.action || ''];
+    case 'dismiss_popups': return [t('tool.dismiss_popups'), i.prefer || ''];
+    case 'read_network': return [t('tool.read_network'), i.pattern || ''];
+    case 'upload_file': return [t('tool.upload_file'), i.ref || ''];
+    case 'notify': return [t('tool.notify'), short(i.title || i.message || '', 30)];
     case 'javascript': return [t('tool.javascript'), short(i.code, 40)];
     case 'read_console': return [t('tool.read_console'), ''];
     case 'wait': return [t('tool.wait'), `${i.seconds}s`];
+    case 'agent_status': return [t('tool.agent_status'), ''];
     default: return [call.name, ''];
   }
 }
@@ -137,8 +167,11 @@ async function init() {
   renderModelButton();
   renderConversation();
   refreshTab();
+  refreshActiveRuns();
+  refreshExtState();
   refreshBridge();
   checkPendingPrompt();
+  updateComposerButtons();
   $('input').focus();
   setTimeout(() => detectAgents(false), 800);
 }
@@ -151,13 +184,19 @@ function activeProfile() {
 
 async function refreshTab() {
   try {
-    // While a run is going, show the agent's working tab (it may differ from the tab the user is looking at).
-    let tab = running?.tabId ? await chrome.tabs.get(running.tabId).catch(() => null) : null;
-    $('tabChip').classList.toggle('working', !!tab);
-    $('tabChip').title = tab ? t('tab.working') : '';
-    if (!tab) [tab] = await chrome.tabs.query({ active: true, windowId });
+    const [active] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+    const boundId = running?.tabId || conv?.tabId || (extState.active ? extState.tabId : null);
+    const isWorking = (!!running?.tabId || (extState.active && Number.isInteger(extState.tabId))) && Number.isInteger(boundId);
+    let tab = boundId ? await chrome.tabs.get(boundId).catch(() => null) : null;
+    $('tabChip').classList.toggle('working', isWorking && !!tab);
+    $('tabChip').classList.toggle('paused', !running && extState.active && extState.paused && !!tab);
+    $('tabChip').classList.toggle('handoff', !running && extState.active && extState.handoff && !!tab);
+    $('tabChip').title = tab && isWorking ? t('tab.jump') : '';
+    const canBind = !!tab && !!active && active.id !== tab.id;
+    $('bindTabBtn')?.classList.toggle('hidden', !canBind);
+    if (!tab) tab = active;
     if (!tab) return;
-    $('tabTitle').textContent = tab.title || tab.url || '';
+    $('tabTitle').textContent = (tab.title || tab.url || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
     $('tabFavicon').src = tab.favIconUrl || 'icons/icon16.png';
     $('tabFavicon').onerror = () => ($('tabFavicon').src = 'icons/icon16.png');
   } catch {}
@@ -173,13 +212,385 @@ function syncPanelGroup(title = '') {
   chrome.runtime.sendMessage({ type: 'panel-group', windowId, title }).catch(() => {});
 }
 async function workingTab() {
+  if (Number.isInteger(conv?.tabId)) {
+    const existing = await chrome.tabs.get(conv.tabId).catch(() => null);
+    if (existing) return existing;
+    conv.tabId = null;
+  }
   const [tab] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
   return tab || null;
 }
+function renderActiveRuns(list) {
+  const bar = $('activeRunsBar');
+  if (!bar) return;
+  const items = Array.isArray(list) ? list : [];
+  // Show the live multi-tab bar when 2+ tasks are running simultaneously or an external/other-tab run is active.
+  const show = items.length > 1 || (items.length === 1 && (!running || items[0].run !== running.runId));
+  bar.classList.toggle('hidden', !show);
+  bar.innerHTML = '';
+  if (!show) return;
+  for (const r of items) {
+    const stCls = r.state === 'approval' ? ' approval' : r.state === 'paused' ? ' paused' : r.state === 'handoff' || r.obstacles?.length ? ' handoff' : '';
+    const b = el('button', 'run-pill' + stCls);
+    const label = [r.taskName || r.agentName || (r.mcp ? 'MCP' : 'Omni'), short(r.title || `#${r.tabId}`, 22)].filter(Boolean).join(' · ');
+    const badge = r.state === 'paused' ? '⏸' : r.obstacles?.length || r.state === 'handoff' ? '⚠' : '↗';
+    b.innerHTML = `<span class="rdot"></span><span class="rtxt">${escapeHtml(label)}</span><span>${badge}</span>`;
+    b.title = t('tab.jump');
+    b.onclick = async () => {
+      if (!Number.isInteger(r.tabId)) return;
+      const tab = await chrome.tabs.update(r.tabId, { active: true }).catch(() => null);
+      if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    };
+    bar.appendChild(b);
+  }
+}
+
+async function refreshActiveRuns() {
+  try {
+    renderActiveRuns(await chrome.runtime.sendMessage({ type: 'runs-list' }));
+  } catch {}
+}
+
+const extState = {
+  client: '',
+  clientId: '',
+  clientProfile: '',
+  run: '',
+  tabId: null,
+  groupId: null,
+  taskName: '',
+  state: 'idle',
+  active: false,
+  paused: false,
+  handoff: false,
+  obstacles: [],
+  steps: [],
+  feedback: [],
+};
+
+const CLIENT_BADGE_LABELS = {
+  antigravity: 'Antigravity',
+  'claude-desktop': 'Claude Desktop',
+  'claude-code': 'Claude Code',
+  claude: 'Claude',
+  codex: 'Codex',
+  cursor: 'Cursor',
+  windsurf: 'Windsurf',
+  vscode: 'VS Code',
+  gemini: 'Gemini',
+};
+
+function clientBadgeInfo() {
+  const raw = String(extState.client || extState.clientId || 'MCP').trim();
+  const prof = String(extState.clientProfile || '').toLowerCase();
+  if (prof && CLIENT_BADGE_LABELS[prof]) return { slug: prof, label: CLIENT_BADGE_LABELS[prof] };
+  const low = raw.toLowerCase();
+  if (/antigravity/.test(low)) return { slug: 'antigravity', label: 'Antigravity' };
+  if (/claude.*desktop|claude-ai/.test(low)) return { slug: 'claude-desktop', label: 'Claude Desktop' };
+  if (/claude.*code/.test(low)) return { slug: 'claude-code', label: 'Claude Code' };
+  if (/claude/.test(low)) return { slug: 'claude', label: 'Claude' };
+  if (/codex/.test(low)) return { slug: 'codex', label: 'Codex' };
+  if (/cursor/.test(low)) return { slug: 'cursor', label: 'Cursor' };
+  if (/windsurf/.test(low)) return { slug: 'windsurf', label: 'Windsurf' };
+  if (/vscode|copilot|visual studio/.test(low)) return { slug: 'vscode', label: 'VS Code' };
+  if (/gemini/.test(low)) return { slug: 'gemini', label: 'Gemini' };
+  return { slug: prof || 'mcp', label: raw || 'MCP' };
+}
+
+function obstacleTitle(kind) {
+  const k = String(kind || '').toLowerCase();
+  if (k === 'captcha') return t('obstacle.captcha');
+  if (k === '2fa' || k === 'otp') return t('obstacle.2fa');
+  if (k === 'login') return t('obstacle.login');
+  if (k === 'dialog') return t('obstacle.dialog');
+  if (k === 'modal') return t('obstacle.modal');
+  return kind || 'handoff';
+}
+
+function applyExtSnapshot(snap) {
+  if (!snap || typeof snap !== 'object') return;
+  if (snap.run !== undefined) extState.run = snap.run || '';
+  if (snap.client !== undefined) extState.client = snap.client || '';
+  if (snap.clientId !== undefined) extState.clientId = snap.clientId || '';
+  if (snap.clientProfile !== undefined) extState.clientProfile = snap.clientProfile || '';
+  if (snap.tabId !== undefined) extState.tabId = snap.tabId;
+  if (snap.groupId !== undefined) extState.groupId = snap.groupId;
+  if (snap.taskName !== undefined) extState.taskName = snap.taskName || '';
+  if (snap.state !== undefined) extState.state = snap.state || 'idle';
+  if (snap.active !== undefined) extState.active = !!snap.active;
+  if (snap.paused !== undefined) extState.paused = !!snap.paused;
+  if (snap.handoff !== undefined) extState.handoff = !!snap.handoff;
+  if (Array.isArray(snap.obstacles)) extState.obstacles = snap.obstacles;
+  if (Array.isArray(snap.steps)) extState.steps = snap.steps;
+  if (Array.isArray(snap.feedback)) extState.feedback = snap.feedback;
+  if (Array.isArray(snap.activeRuns)) renderActiveRuns(snap.activeRuns);
+  renderExtDock();
+  refreshTab();
+}
+
+async function refreshExtState() {
+  try {
+    const snap = await chrome.runtime.sendMessage({ type: 'get-ext-state' });
+    if (snap) applyExtSnapshot(snap);
+  } catch {}
+}
+
+async function submitExtFeedback() {
+  const input = $('extFeedbackInput');
+  if (!input) return;
+  const textVal = input.value.trim();
+  if (!textVal) return;
+  input.value = '';
+  const id = 'fb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  const optimistic = { id, text: textVal, source: 'sidepanel', status: 'queued', ts: Date.now() };
+  extState.feedback.push(optimistic);
+  if (extState.feedback.length > 20) extState.feedback.shift();
+  renderExtDock();
+  const res = await chrome.runtime
+    .sendMessage({
+      type: 'feedback-from-panel',
+      id,
+      text: textVal,
+      run: extState.run,
+      client: extState.clientId || undefined,
+      tabId: extState.tabId,
+      taskName: extState.taskName,
+      source: 'sidepanel',
+    })
+    .catch(() => null);
+  if (res?.status) {
+    const hit = extState.feedback.find((x) => x.id === id);
+    if (hit) hit.status = res.status;
+    renderExtDock();
+  }
+}
+
+function renderExtDock() {
+  const dock = $('extAgentDock');
+  if (!dock) return;
+  const prevInput = $('extFeedbackInput');
+  const draft = prevInput ? prevInput.value : '';
+  const hadFocus = prevInput && document.activeElement === prevInput;
+  const selStart = hadFocus ? prevInput.selectionStart : null;
+  const selEnd = hadFocus ? prevInput.selectionEnd : null;
+
+  const hasContent = extState.steps.length > 0 || extState.active || extState.handoff || extState.obstacles.length > 0 || extState.feedback.length > 0;
+  if (!hasContent) {
+    dock.classList.add('hidden');
+    dock.innerHTML = '';
+    return;
+  }
+  dock.classList.remove('hidden');
+  const isHandoff = extState.handoff || extState.state === 'handoff' || extState.obstacles.length > 0;
+  dock.classList.toggle('idle', !extState.active && !isHandoff);
+  dock.classList.toggle('paused', extState.active && extState.paused && !isHandoff);
+  dock.classList.toggle('handoff', isHandoff);
+  dock.innerHTML = '';
+
+  const badge = clientBadgeInfo();
+  const clientLabel = badge.label;
+  let titleText = t('ext.idle', { client: clientLabel });
+  if (isHandoff) titleText = t('ext.handoff', { client: clientLabel });
+  else if (extState.state === 'stopped') titleText = t('ext.stopped', { client: clientLabel });
+  else if (extState.active && extState.paused) titleText = t('ext.paused', { client: clientLabel });
+  else if (extState.active) titleText = t('ext.live', { client: clientLabel });
+
+  const head = el('div', 'ext-dock-head');
+  const stepCount = extState.steps.length ? ` (${extState.steps.length})` : '';
+  const taskChip = extState.taskName ? `<span class="ext-task-chip">${escapeHtml(short(extState.taskName, 20))}</span>` : '';
+  head.innerHTML = `<span class="ext-dock-dot"></span><span class="ext-client-badge" data-profile="${escapeHtml(badge.slug)}">${escapeHtml(clientLabel)}</span><span class="ext-dock-title">${escapeHtml(titleText)}${stepCount}</span>${taskChip}`;
+
+  const acts = el('div', 'ext-dock-actions');
+  if (Number.isInteger(extState.tabId)) {
+    const jBtn = el('button', 'ext-dock-btn', escapeHtml(t('ext.jump')));
+    jBtn.onclick = async () => {
+      const tab = await chrome.tabs.update(extState.tabId, { active: true }).catch(() => null);
+      if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+    };
+    acts.appendChild(jBtn);
+  }
+  if (extState.active && extState.run) {
+    const pBtn = el('button', 'ext-dock-btn', escapeHtml(extState.paused ? t('hud.resume') : t('hud.pause')));
+    pBtn.id = 'extPauseBtn';
+    pBtn.onclick = async () => {
+      const type = extState.paused ? 'resume-run' : 'pause-run';
+      const ok = await chrome.runtime.sendMessage({ type, run: extState.run, tabId: extState.tabId }).catch(() => false);
+      if (ok !== false) extState.paused = !extState.paused;
+      extState.state = extState.paused ? 'paused' : 'running';
+      renderExtDock();
+    };
+    const sBtn = el('button', 'ext-dock-btn danger', escapeHtml(t('hud.stop')));
+    sBtn.id = 'extStopBtn';
+    sBtn.onclick = async () => {
+      await chrome.runtime.sendMessage({ type: 'stop-ext-run', run: extState.run, tabId: extState.tabId }).catch(() => {});
+      extState.active = false;
+      extState.paused = false;
+      extState.handoff = false;
+      extState.obstacles = [];
+      extState.state = 'stopped';
+      renderExtDock();
+    };
+    acts.append(pBtn, sBtn);
+  } else if (Number.isInteger(extState.tabId)) {
+    const tBtn = el('button', 'ext-dock-btn', escapeHtml(t('ext.takeover')));
+    tBtn.onclick = async () => {
+      conv.tabId = extState.tabId;
+      await saveConversation(conv);
+      refreshTab();
+      $('input').focus();
+    };
+    acts.appendChild(tBtn);
+  }
+  const xBtn = el('button', 'ext-dock-btn', '×');
+  xBtn.onclick = () => {
+    extState.steps = [];
+    extState.feedback = [];
+    extState.obstacles = [];
+    extState.handoff = false;
+    extState.active = false;
+    renderExtDock();
+  };
+  acts.appendChild(xBtn);
+  head.appendChild(acts);
+  dock.appendChild(head);
+
+  if (isHandoff) {
+    const banner = el('div', 'ext-handoff-banner');
+    banner.id = 'extHandoffBanner';
+    const kinds = (extState.obstacles || []).map((o) => obstacleTitle(o.kind)).filter(Boolean);
+    const kindText = kinds.length ? kinds.join(' · ') : obstacleTitle('login');
+    const detail = extState.obstacles?.[0]?.detail || t('handoff.detail');
+    const info = el('div', 'ext-handoff-info');
+    info.innerHTML = `<b>${escapeHtml(t('handoff.banner', { kind: kindText }))}</b><span>${escapeHtml(short(detail, 110))}</span>`;
+    const doneBtn = el('button', 'ext-handoff-btn', escapeHtml(t('handoff.done')));
+    doneBtn.id = 'extHandoffDoneBtn';
+    doneBtn.type = 'button';
+    doneBtn.onclick = async () => {
+      await chrome.runtime.sendMessage({ type: 'handoff-done-from-panel', run: extState.run, tabId: extState.tabId }).catch(() => {});
+      extState.handoff = false;
+      extState.paused = false;
+      extState.obstacles = [];
+      extState.state = 'running';
+      renderExtDock();
+    };
+    banner.append(info, doneBtn);
+    dock.appendChild(banner);
+  }
+
+  if (extState.active || isHandoff || extState.run) {
+    const fbWrap = el('div', 'ext-feedback-wrap');
+    const form = el('form', 'ext-feedback-row');
+    form.id = 'extFeedbackForm';
+    const inp = document.createElement('input');
+    inp.id = 'extFeedbackInput';
+    inp.className = 'ext-feedback-input';
+    inp.type = 'text';
+    inp.placeholder = t('fb.placeholder');
+    inp.autocomplete = 'off';
+    const sendBtn = el('button', 'ext-feedback-send', escapeHtml(t('fb.send')));
+    sendBtn.id = 'extFeedbackSend';
+    sendBtn.type = 'submit';
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      submitExtFeedback();
+    };
+    form.append(inp, sendBtn);
+    fbWrap.appendChild(form);
+
+    const recentFb = extState.feedback.slice(-3);
+    if (recentFb.length) {
+      const pills = el('div', 'ext-feedback-pills');
+      for (const fb of recentFb) {
+        const st = fb.status === 'delivered' ? 'delivered' : fb.status === 'buffered' ? 'buffered' : 'queued';
+        const pill = el('div', 'ext-fb-item');
+        pill.innerHTML = `<span class="fb-txt">${escapeHtml(short(fb.text, 40))}</span><span class="fb-pill ${st}">${escapeHtml(t('fb.' + st))}</span>`;
+        pills.appendChild(pill);
+      }
+      fbWrap.appendChild(pills);
+    }
+    dock.appendChild(fbWrap);
+  }
+
+  if (extState.steps.length) {
+    const list = el('div', 'ext-dock-steps');
+    for (const s of extState.steps.slice(-8).reverse()) {
+      const [verb, sub] = toolLabel(s.call);
+      const row = el('div', 'ext-step');
+      row.innerHTML = `<span>${s.ok === undefined ? '⏳' : s.ok ? '✓' : '✗'}</span><b>${escapeHtml(verb)}</b><span>${escapeHtml(sub || '')}</span>${s.ms != null ? `<span class="ms">${s.ms}ms</span>` : ''}`;
+      list.appendChild(row);
+    }
+    dock.appendChild(list);
+  }
+
+  const nextInput = $('extFeedbackInput');
+  if (nextInput && draft) nextInput.value = draft;
+  if (nextInput && hadFocus) {
+    nextInput.focus();
+    if (selStart != null && selEnd != null) {
+      try {
+        nextInput.setSelectionRange(selStart, selEnd);
+      } catch {}
+    }
+  }
+}
+
 chrome.runtime.onMessage.addListener((msg) => {
   if (msg?.type === 'run-tab' && running && msg.run === running.runId) {
     running.tabId = msg.tabId;
+    if (Number.isInteger(msg.tabId)) conv.tabId = msg.tabId;
+    if (msg.groupId != null) conv.groupId = msg.groupId;
     refreshTab();
+  }
+  if (msg?.type === 'runs-update') renderActiveRuns(msg.runs);
+  if (msg?.type === 'ext-state') applyExtSnapshot(msg.state);
+  if (msg?.type === 'feedback-status') {
+    const ids = msg.ids ? new Set(msg.ids) : msg.id ? new Set([msg.id]) : null;
+    if (ids) {
+      for (const fb of extState.feedback) {
+        if (ids.has(fb.id)) {
+          fb.status = msg.status || 'delivered';
+          if (msg.deliveredAt) fb.deliveredAt = msg.deliveredAt;
+        }
+      }
+      renderExtDock();
+    }
+  }
+  if (msg?.type === 'run-guidance' && running && (!msg.run || msg.run === running.runId)) {
+    if (!running.local) {
+      running.guidanceQueue.push({ id: msg.id, text: msg.text, source: msg.source || 'notch', ts: msg.ts || Date.now() });
+      notice(t('fb.sentNotice', { source: msg.source || 'notch', text: msg.text }), 'guidance');
+    }
+  }
+  if (msg?.type === 'mcp-event') {
+    if (msg.client) extState.client = msg.client;
+    if (msg.clientId) extState.clientId = msg.clientId;
+    if (msg.clientProfile) extState.clientProfile = msg.clientProfile;
+    if (msg.run) extState.run = msg.run;
+    if (Number.isInteger(msg.tabId)) extState.tabId = msg.tabId;
+    if (Array.isArray(msg.obstacles)) {
+      extState.obstacles = msg.obstacles;
+      extState.handoff = msg.obstacles.length > 0;
+      if (extState.handoff) extState.state = 'handoff';
+    }
+    if (msg.phase === 'start') {
+      extState.active = true;
+      if (!extState.paused && !extState.handoff) extState.state = 'running';
+      extState.steps.push({ id: msg.call.id, call: msg.call, ok: undefined, ms: null });
+      if (extState.steps.length > 30) extState.steps.shift();
+    } else if (msg.phase === 'done') {
+      const hit = extState.steps.find((x) => x.id === msg.call.id);
+      if (hit) {
+        hit.ok = !!msg.ok;
+        hit.ms = msg.ms;
+      } else {
+        extState.steps.push({ id: msg.call.id, call: msg.call, ok: !!msg.ok, ms: msg.ms });
+      }
+      extState.active = extState.state !== 'done' && extState.state !== 'stopped' ? true : extState.steps.some((x) => x.ok === undefined);
+    }
+    renderExtDock();
+  }
+  if (msg?.type === 'stop-run' && running && (!msg.run || msg.run === running.runId)) {
+    stop();
   }
 });
 
@@ -479,24 +890,57 @@ function fillToolBody(card, result) {
   }
 }
 
+function updateToolGroupSummary(group) {
+  if (!group) return;
+  const cards = [...group.querySelectorAll('.tool')];
+  const n = cards.length;
+  const hasRunning = cards.some((c) => c.classList.contains('running') || c.classList.contains('pending'));
+  const hasErr = cards.some((c) => c.classList.contains('err'));
+  group.classList.toggle('running', hasRunning);
+  group.classList.toggle('ok', !hasRunning && !hasErr && n > 0);
+  group.classList.toggle('err', !hasRunning && hasErr);
+  const last = cards[cards.length - 1];
+  const lastVerb = last?.querySelector('.tool-label b')?.textContent || '';
+  const lbl = group.querySelector('.tg-label');
+  if (lbl) {
+    lbl.textContent = hasRunning
+      ? `${t('tg.running', { n })}${lastVerb ? ' · ' + lastVerb : ''}`
+      : t('tg.done', { n });
+  }
+}
+
+function makeToolGroup(open = false) {
+  const details = el('details', 'tool-group');
+  if (open) details.open = true;
+  details.innerHTML = `<summary><span class="tg-dot"></span><span class="tg-label"></span><span class="tg-chev">▸</span></summary>`;
+  const tools = el('div', 'tools');
+  details.appendChild(tools);
+  return { details, tools };
+}
+
 function renderAssistant(m, resultsById, container) {
   const turn = container || el('div', 'turn');
   turn.innerHTML = '';
   const cards = new Map();
+  let group = null;
   let tools = null;
   for (const c of m.content) {
     if (c.type === 'thinking' && c.text) {
-      tools = null;
+      if (group) updateToolGroupSummary(group);
+      group = tools = null;
       const d = el('details', 'thinking');
       d.innerHTML = `<summary>${escapeHtml(t('chat.thought'))}</summary><div class="md">${escapeHtml(c.text)}</div>`;
       turn.appendChild(d);
     } else if (c.type === 'text' && c.text) {
-      tools = null;
+      if (group) updateToolGroupSummary(group);
+      group = tools = null;
       turn.appendChild(el('div', 'md', renderMarkdown(c.text)));
     } else if (c.type === 'tool_call') {
       if (!tools) {
-        tools = el('div', 'tools');
-        turn.appendChild(tools);
+        const g = makeToolGroup(false);
+        group = g.details;
+        tools = g.tools;
+        turn.appendChild(group);
       }
       const r = resultsById.get(c.id);
       const card = toolCard(c, r, r ? (r.isError ? 'err' : 'ok') : 'pending');
@@ -504,6 +948,7 @@ function renderAssistant(m, resultsById, container) {
       tools.appendChild(card);
     }
   }
+  if (group) updateToolGroupSummary(group);
   turn.__cards = cards;
   return turn;
 }
@@ -552,6 +997,45 @@ function setRunning(on) {
   const b = $('sendBtn');
   b.classList.toggle('stop', on);
   b.title = on ? t('btn.stop') : t('btn.send');
+  $('input').placeholder = on ? t('fb.panelPlaceholder') : t('input.placeholder');
+  updateComposerButtons();
+}
+
+function updateComposerButtons() {
+  const guide = $('guideBtn');
+  if (!guide) return;
+  const hasText = $('input').value.trim().length > 0;
+  guide.classList.toggle('hidden', !running || !hasText);
+}
+
+async function sendGuidance() {
+  if (!running) return;
+  const textVal = $('input').value.trim();
+  if (!textVal) return;
+  $('input').value = '';
+  autoGrow();
+  updateComposerButtons();
+  $('input').focus();
+  const id = 'fb_' + Date.now() + '_' + Math.random().toString(36).slice(2, 6);
+  if (!running.local) {
+    running.guidanceQueue.push({ id, text: textVal, source: 'sidepanel', ts: Date.now() });
+    notice(t('fb.sentNotice', { source: 'sidepanel', text: textVal }), 'guidance');
+    return;
+  }
+  const res = await chrome.runtime
+    .sendMessage({
+      type: 'feedback-from-panel',
+      id,
+      text: textVal,
+      run: 'local:' + running.runId,
+      client: 'local:' + running.runId,
+      tabId: running.tabId,
+      taskName: conv.title || '',
+      source: 'sidepanel',
+    })
+    .catch(() => null);
+  const statusLabel = res?.status === 'buffered' ? t('fb.buffered') : t('fb.queued');
+  notice(t('fb.sentNotice', { source: statusLabel, text: textVal }), 'guidance');
 }
 
 function renderAttachments() {
@@ -648,12 +1132,25 @@ async function startRun(taskTitle = '') {
   const controller = new AbortController();
   const runId = newRunKey();
   const startTab = await workingTab();
-  running = { controller, runId, tabId: startTab?.id };
+  running = { controller, runId, tabId: startTab?.id, local: false, guidanceQueue: [] };
   setRunning(true);
   const ctx = { windowId, run: runId };
   try {
-    const b = await chrome.runtime.sendMessage({ type: 'run-begin', run: runId, tabId: startTab?.id, windowId, title: runTitle });
-    if (b?.tabId) running.tabId = b.tabId;
+    const b = await chrome.runtime.sendMessage({
+      type: 'run-begin',
+      run: runId,
+      tabId: startTab?.id,
+      windowId,
+      title: runTitle,
+      task: conv.title || runTitle || '',
+      url: !startTab && conv.lastUrl ? conv.lastUrl : '',
+    });
+    if (b?.tabId) {
+      running.tabId = b.tabId;
+      conv.tabId = b.tabId;
+    }
+    if (b?.groupId != null) conv.groupId = b.groupId;
+    if (b?.lastUrl) conv.lastUrl = b.lastUrl;
   } catch {}
   refreshTab();
   settings.permissionMode = $('modeSelect').value;
@@ -742,12 +1239,18 @@ async function startRun(taskTitle = '') {
           break;
         case 'tool_running': {
           const card = turn?.__cards?.get(ev.call.id);
-          if (card) card.className = 'tool running';
+          if (card) {
+            card.className = 'tool running';
+            updateToolGroupSummary(card.closest('.tool-group'));
+          }
           break;
         }
         case 'tool_result': {
           const card = turn?.__cards?.get(ev.call.id);
-          if (card) fillToolBody(card, ev.result);
+          if (card) {
+            fillToolBody(card, ev.result);
+            updateToolGroupSummary(card.closest('.tool-group'));
+          }
           scrollBottom();
           break;
         }
@@ -772,6 +1275,10 @@ async function startRun(taskTitle = '') {
     },
     execTool(call) {
       return chrome.runtime.sendMessage({ type: 'tool', name: call.name, input: call.input, ctx });
+    },
+    consumeGuidance() {
+      if (!running?.guidanceQueue?.length) return [];
+      return running.guidanceQueue.splice(0);
     },
     save: () => saveConversation(conv),
   };
@@ -818,7 +1325,8 @@ function approvalCard(turn, call, preview) {
         btns.append(mk(escapeHtml(t('appr.allow')), 'primary', 'allow'), mk(escapeHtml(t('appr.always')), '', 'always'), mk(escapeHtml(t('appr.deny')), 'danger', 'deny'));
         card.appendChild(btns);
         const toolCardEl = turn?.__cards?.get(call.id);
-        if (toolCardEl) toolCardEl.after(card);
+        const anchor = toolCardEl?.closest('.tool-group') || toolCardEl;
+        if (anchor) anchor.after(card);
         else (turn || $('messages')).appendChild(card);
         scrollBottom(true);
         pendingApproval = () => resolve('deny');
@@ -849,7 +1357,7 @@ async function startLocalRun(profile, taskTitle = '') {
   const runId = newRunKey();
   const controller = new AbortController();
   const startTab = await workingTab();
-  running = { controller, runId, tabId: startTab?.id };
+  running = { controller, runId, tabId: startTab?.id, local: true, guidanceQueue: [] };
   setRunning(true);
   refreshTab();
   settings.permissionMode = $('modeSelect').value;
@@ -970,6 +1478,7 @@ async function startLocalRun(profile, taskTitle = '') {
         windowId,
         tabId: startTab?.id,
         title: taskTitle || conv.title || '',
+        task: conv.title || taskTitle || '',
       });
     } catch (e) {
       portHandlers.delete(onMsg);
@@ -1111,6 +1620,7 @@ function openSettings() {
   $('setHumanPace').checked = settings.humanPace !== false;
   $('setWorkInBackground').checked = settings.workInBackground !== false;
   $('setGroupTabs').checked = settings.groupTabs !== false;
+  $('setCollapseDone').checked = !!settings.collapseDoneGroups;
   renderDefaultProfileSelect();
   renderProfiles();
   refreshBridge();
@@ -1250,6 +1760,7 @@ async function saveGeneral() {
   settings.humanPace = $('setHumanPace').checked;
   settings.workInBackground = $('setWorkInBackground').checked;
   settings.groupTabs = $('setGroupTabs').checked;
+  settings.collapseDoneGroups = $('setCollapseDone').checked;
   $('modeSelect').value = settings.permissionMode;
   await saveSettings(settings);
   setTimeout(refreshBridge, 400);
@@ -1406,6 +1917,8 @@ function relocalize() {
   renderPresetOptions();
   renderModelButton();
   setRunning(!!running);
+  renderExtDock();
+  refreshActiveRuns();
   if (!conv.messages.length) renderConversation();
   if (!$('settingsPanel').classList.contains('hidden')) {
     renderDefaultProfileSelect();
@@ -1419,11 +1932,18 @@ function relocalize() {
 function bindUI() {
   renderPresetOptions();
 
-  $('input').addEventListener('input', autoGrow);
+  $('input').addEventListener('input', () => {
+    autoGrow();
+    updateComposerButtons();
+  });
   $('input').addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
       e.preventDefault();
-      send();
+      if (running) {
+        if ($('input').value.trim()) sendGuidance();
+      } else {
+        send();
+      }
     }
   });
   document.addEventListener('keydown', (e) => {
@@ -1433,7 +1953,62 @@ function bindUI() {
     }
   });
   $('sendBtn').onclick = send;
+  if ($('guideBtn')) $('guideBtn').onclick = sendGuidance;
   $('shotBtn').onclick = takeShot;
+  // Voice input (Chrome Web Speech API)
+  const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+  let speechRec = null;
+  if (!SpeechRec && $('micBtn')) $('micBtn').classList.add('hidden');
+  if (SpeechRec && $('micBtn')) {
+    $('micBtn').onclick = () => {
+      if (speechRec) {
+        speechRec.stop();
+        return;
+      }
+      const rec = new SpeechRec();
+      rec.lang = locale();
+      rec.interimResults = true;
+      rec.continuous = false;
+      const baseText = $('input').value;
+      speechRec = rec;
+      $('micBtn').classList.add('recording');
+      rec.onresult = (ev) => {
+        const transcript = [...ev.results].map((r) => r[0]?.transcript || '').join('');
+        $('input').value = baseText ? baseText.trimEnd() + ' ' + transcript : transcript;
+        autoGrow();
+      };
+      rec.onend = rec.onerror = () => {
+        speechRec = null;
+        $('micBtn').classList.remove('recording');
+      };
+      try {
+        rec.start();
+      } catch {
+        speechRec = null;
+        $('micBtn').classList.remove('recording');
+      }
+    };
+  }
+  $('tabChip').onclick = async (e) => {
+    if (e.target.closest('#bindTabBtn')) return;
+    const id = running?.tabId || conv?.tabId;
+    if (!Number.isInteger(id)) return;
+    const tab = await chrome.tabs.update(id, { active: true }).catch(() => null);
+    if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  };
+  $('bindTabBtn').onclick = async (e) => {
+    e.stopPropagation();
+    const [active] = await chrome.tabs.query({ active: true, windowId }).catch(() => []);
+    if (!active) return;
+    conv.tabId = active.id;
+    if (active.url) conv.lastUrl = active.url;
+    if (running) {
+      running.tabId = active.id;
+      await chrome.runtime.sendMessage({ type: 'tool', name: 'tabs_switch', input: { tabId: active.id }, ctx: { run: running.runId, windowId } }).catch(() => {});
+    }
+    await saveConversation(conv);
+    refreshTab();
+  };
   $('modeSelect').onchange = async () => {
     settings.permissionMode = $('modeSelect').value;
     await saveSettings(settings);
@@ -1474,7 +2049,7 @@ function bindUI() {
     await saveSettings(settings);
     relocalize();
   });
-  for (const id of ['setMode', 'setMaxSteps', 'setInstructions', 'mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setDefaultProfile', 'setShowCursor', 'setHumanPace']) {
+  for (const id of ['setMode', 'setMaxSteps', 'setInstructions', 'mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setDefaultProfile', 'setShowCursor', 'setHumanPace', 'setWorkInBackground', 'setGroupTabs', 'setCollapseDone']) {
     $(id).addEventListener('change', saveGeneral);
   }
   $('addProfileBtn').onclick = () => openProfileEditor(newProfile($('addPreset').value), true);

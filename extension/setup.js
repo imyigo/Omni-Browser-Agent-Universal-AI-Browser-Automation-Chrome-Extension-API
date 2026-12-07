@@ -55,9 +55,12 @@ function renderAgents() {
     btn.onclick = async () => {
       let p;
       if (a.mode === 'local') {
-        p = newLocalProfile(a.id, a.name, a.models);
+        p = newLocalProfile(a);
       } else {
-        p = newProfile(a.preset, { name: a.name, baseUrl: a.baseUrl, model: a.models?.[0] || '' });
+        p = newProfile(a.preset);
+        p.name = a.name || p.name;
+        p.baseUrl = a.baseUrl || p.baseUrl;
+        p.model = a.models?.[0] || '';
       }
       settings.profiles.push(p);
       settings.activeProfileId = p.id;

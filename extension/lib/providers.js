@@ -448,12 +448,34 @@ function geminiSchema(s) {
   if (!s || typeof s !== 'object') return s;
   const out = {};
   for (const [k, v] of Object.entries(s)) {
-    if (k === 'additionalProperties' || k === '$schema') continue;
+    if (k === 'additionalProperties' || k === '$schema' || k === 'anyOf' || k === 'oneOf') continue;
     if (k === 'type' && Array.isArray(v)) {
-      out.type = 'string';
+      const nonNull = v.filter((x) => x !== 'null');
+      out.type = nonNull.length === 1 ? nonNull[0] : 'string';
       continue;
     }
     out[k] = geminiSchema(v);
+  }
+  const union = Array.isArray(s.anyOf) ? s.anyOf : Array.isArray(s.oneOf) ? s.oneOf : null;
+  if (union && !out.properties) {
+    const nonNull = union.filter((x) => x && x.type !== 'null').map(geminiSchema);
+    if (nonNull.length === 1) {
+      const merged = { ...nonNull[0], ...out };
+      if (!merged.description && nonNull[0].description) merged.description = nonNull[0].description;
+      return merged;
+    }
+    if (nonNull.length > 1) {
+      const types = [...new Set(nonNull.map((x) => x.type).filter(Boolean))];
+      if (!out.type) out.type = types.length === 1 ? types[0] : 'string';
+      if (!out.description) {
+        const desc = nonNull.map((x) => x.description).filter(Boolean).join('; ');
+        if (desc) out.description = desc;
+      }
+      if (types.length === 1 && types[0] === 'object') {
+        const props = Object.assign({}, ...nonNull.map((x) => x.properties || {}));
+        if (Object.keys(props).length) out.properties = props;
+      }
+    }
   }
   return out;
 }

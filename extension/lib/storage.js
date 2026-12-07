@@ -14,7 +14,8 @@ export const DEFAULT_SETTINGS = {
   showCursor: true,
   humanPace: true, // natural mouse paths and per-character typing
   workInBackground: true, // the agent keeps working in its own tab while the user uses other tabs
-  groupTabs: true, // put the agent's tabs in an "Omni" tab group
+  groupTabs: true, // put the agent's tabs in task-specific tab groups
+  collapseDoneGroups: false, // auto-collapse task tab group when done (if user is not viewing it)
   language: 'auto', // 'auto' follows Chrome's UI language
   schema: 2,
 };
@@ -36,25 +37,33 @@ export function newProfile(preset = 'anthropic') {
   };
 }
 
+let loadSettingsInFlight = null;
+
 export async function loadSettings() {
-  const { settings } = await chrome.storage.local.get('settings');
-  const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
-  s.mcp = { ...DEFAULT_SETTINGS.mcp, ...(s.mcp || {}) };
-  let dirty = false;
-  if (!settings || (settings.schema || 1) < 2) {
-    // v1 -> v2: the bridge is on by default and no longer needs a pasted token locally.
-    s.mcp.enabled = true;
-    if (s.mcp.token && !/^[A-Za-z0-9_-]{20,}$/.test(s.mcp.token)) s.mcp.token = '';
-    s.schema = 2;
-    dirty = true;
-  }
-  if (!s.browserId) {
-    s.browserId = 'br-' + Math.random().toString(36).slice(2, 10);
-    dirty = true;
-  }
-  if (!s.activeProfileId && s.profiles.length) s.activeProfileId = s.profiles[0].id;
-  if (dirty) await chrome.storage.local.set({ settings: s });
-  return s;
+  if (loadSettingsInFlight) return loadSettingsInFlight;
+  loadSettingsInFlight = (async () => {
+    const { settings } = await chrome.storage.local.get('settings');
+    const s = { ...DEFAULT_SETTINGS, ...(settings || {}) };
+    s.mcp = { ...DEFAULT_SETTINGS.mcp, ...(s.mcp || {}) };
+    let dirty = false;
+    if (!settings || (settings.schema || 1) < 2) {
+      // v1 -> v2: the bridge is on by default and no longer needs a pasted token locally.
+      s.mcp.enabled = true;
+      if (s.mcp.token && !/^[A-Za-z0-9_-]{20,}$/.test(s.mcp.token)) s.mcp.token = '';
+      s.schema = 2;
+      dirty = true;
+    }
+    if (!s.browserId) {
+      s.browserId = 'br-' + Math.random().toString(36).slice(2, 10);
+      dirty = true;
+    }
+    if (!s.activeProfileId && s.profiles.length) s.activeProfileId = s.profiles[0].id;
+    if (dirty) await chrome.storage.local.set({ settings: s });
+    return s;
+  })().finally(() => {
+    loadSettingsInFlight = null;
+  });
+  return loadSettingsInFlight;
 }
 
 // Profile for a locally installed CLI agent (Claude Code, Codex, Gemini CLI): no API key, runs through the broker.

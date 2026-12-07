@@ -12,22 +12,136 @@ const fail = (t) => ({ content: [{ type: 'text', text: String(t) }], isError: tr
 const RESTRICTED = /^(chrome|edge|about|devtools|chrome-extension|view-source):|^https:\/\/chromewebstore\.google\.com|^https:\/\/chrome\.google\.com\/webstore/;
 
 // ---------------------------------------------------------------- agent workspace
-// Every run (a side panel chat, a local AI run, an MCP client) is bound to its own "working tab". Tools act on
-// that tab even while the user looks at another one, so the user is never blocked: clicks, typing and
-// screenshots go through the debugger to the (possibly hidden) tab. The working tab and every tab the agent
-// opens are put in an orange "Omni" tab group so it is visible in the tab strip where the agent works.
+// Every run (a side panel chat, a local AI run, an MCP client) is bound to its own "working tab" and a
+// task-specific Chrome tab group. If a tab/group already exists for the user's task (or URL), Omni reuses
+// it instead of opening duplicate tabs on top of it.
 
-const runs = new Map(); // runKey -> { tabId, groupId, ownGroup, state, lastUsed, mcp }
+const TASK_COLORS = ['orange', 'blue', 'purple', 'cyan', 'pink', 'red'];
+const runs = new Map(); // runKey -> { tabId, groupId, ownGroup, state, lastUsed, startedAt, step, mcp, taskKey, taskName, color, lastUrl, obstacles }
+const tasks = new Map(); // taskKey -> { taskName, groupId, tabId, color, lastUrl, lastUsed }
 const ourGroups = new Set(); // tab groups created by Omni (renamed per state; user groups are never renamed)
+const groupTasks = new Map(); // groupId -> { taskKey, taskName, color }
+const pausedRuns = new Map(); // runKey -> { paused: boolean, waiters: Function[] }
+const notifTabs = new Map(); // notificationId -> tabId
+const statusListeners = new Set(); // in-process listeners for background.js
 let runsLoaded = null;
+
+function tr(key, fallback, vars) {
+  const v = t(key, vars);
+  return v === key ? fallback : v;
+}
+
+export function onRunStatusChange(fn) {
+  if (typeof fn !== 'function') return () => {};
+  statusListeners.add(fn);
+  return () => statusListeners.delete(fn);
+}
+
+export function tabForNotification(notifId) {
+  const id = notifTabs.get(notifId);
+  notifTabs.delete(notifId);
+  return id;
+}
+
+export async function pauseRun(key) {
+  await loadRuns();
+  const r = runs.get(key);
+  if (!r) return false;
+  let p = pausedRuns.get(key);
+  if (!p) pausedRuns.set(key, (p = { paused: true, waiters: [] }));
+  else p.paused = true;
+  r.state = 'paused';
+  await paintGroup(r);
+  saveRuns();
+  announce(key, r);
+  syncOverlay(key, r, 'state').catch(() => {});
+  return true;
+}
+
+export async function resumeRun(key) {
+  await loadRuns();
+  const p = pausedRuns.get(key);
+  if (p) {
+    p.paused = false;
+    const list = p.waiters.splice(0);
+    for (const fn of list) fn();
+    pausedRuns.delete(key);
+  }
+  const r = runs.get(key);
+  if (!r) return false;
+  r.state = 'running';
+  r.obstacles = [];
+  r.lastUsed = Date.now();
+  await paintGroup(r);
+  saveRuns();
+  announce(key, r);
+  syncOverlay(key, r, 'state').catch(() => {});
+  return true;
+}
+
+export async function togglePauseRun(key) {
+  const p = pausedRuns.get(key);
+  if (p?.paused) return { paused: false, ok: await resumeRun(key) };
+  return { paused: true, ok: await pauseRun(key) };
+}
+
+async function waitIfPaused(key) {
+  if (!key) return;
+  const p = pausedRuns.get(key);
+  if (!p || !p.paused) return;
+  await new Promise((resolve) => p.waiters.push(resolve));
+}
+
+function formatTaskName(raw) {
+  let s = String(raw || '').replace(/[\r\n]+/g, ' ').replace(/\s+/g, ' ').trim();
+  if (!s) return '';
+  s = s.replace(/^https?:\/\/(www\.)?/i, '').replace(/\/+$/, '');
+  return s.length > 24 ? s.slice(0, 23).trimEnd() + '…' : s;
+}
+
+function taskKeyOf(raw) {
+  return formatTaskName(raw).toLowerCase();
+}
+
+function pickTaskColor(taskKey) {
+  if (!taskKey) return 'orange';
+  const prev = tasks.get(taskKey);
+  if (prev?.color) return prev.color;
+  let h = 0;
+  for (let i = 0; i < taskKey.length; i++) h = (h * 31 + taskKey.charCodeAt(i)) >>> 0;
+  return TASK_COLORS[h % TASK_COLORS.length];
+}
+
+function normalizeUrl(raw) {
+  if (!raw) return '';
+  const u = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : 'https://' + raw;
+  try {
+    const p = new URL(u);
+    const pathname = p.pathname.length > 1 ? p.pathname.replace(/\/+$/, '') : p.pathname;
+    return `${p.protocol.toLowerCase()}//${p.host.toLowerCase()}${pathname}${p.search}`;
+  } catch {
+    return u.toLowerCase().replace(/\/+$/, '');
+  }
+}
+
+function isBlankTab(tab) {
+  const u = (tab?.url || tab?.pendingUrl || '').toLowerCase();
+  return !u || u === 'about:blank' || u === 'chrome://newtab/' || u === 'edge://newtab/';
+}
 
 function loadRuns() {
   if (!runsLoaded) {
-    runsLoaded = chrome.storage.session
-      .get('omniRuns')
-      .then(({ omniRuns }) => {
+    runsLoaded = Promise.all([
+      chrome.storage.local.get('omniTasks').catch(() => ({})),
+      chrome.storage.session.get('omniRuns').catch(() => ({})),
+    ])
+      .then(([{ omniTasks }, { omniRuns }]) => {
+        // Load persistent task memory first (survives Chrome restarts), then overlay live session state.
+        for (const [k, v] of Object.entries(omniTasks || {})) if (!tasks.has(k)) tasks.set(k, v);
+        for (const [k, v] of Object.entries(omniRuns?.tasks || {})) tasks.set(k, { ...(tasks.get(k) || {}), ...v });
         for (const [k, v] of Object.entries(omniRuns?.runs || {})) if (!runs.has(k)) runs.set(k, v);
         for (const g of omniRuns?.groups || []) ourGroups.add(g);
+        for (const [g, v] of Object.entries(omniRuns?.groupTasks || {})) if (!groupTasks.has(Number(g))) groupTasks.set(Number(g), v);
       })
       .catch(() => {});
   }
@@ -35,14 +149,33 @@ function loadRuns() {
 }
 
 function saveRuns() {
-  chrome.storage.session.set({ omniRuns: { runs: Object.fromEntries(runs), groups: [...ourGroups] } }).catch(() => {});
+  // Keep 50 most recent tasks persistently in local storage so repeated tasks survive Chrome restarts.
+  const recentTasks = Object.fromEntries(
+    [...tasks.entries()].sort((a, b) => (b[1]?.lastUsed || 0) - (a[1]?.lastUsed || 0)).slice(0, 50),
+  );
+  chrome.storage.local.set({ omniTasks: recentTasks }).catch(() => {});
+  chrome.storage.session
+    .set({
+      omniRuns: {
+        runs: Object.fromEntries(runs),
+        tasks: recentTasks,
+        groups: [...ourGroups],
+        groupTasks: Object.fromEntries(groupTasks),
+      },
+    })
+    .catch(() => {});
 }
 
-let wsPref = { at: 0, bg: true, group: true };
+let wsPref = { at: 0, bg: true, group: true, collapseDone: false };
 async function workspacePrefs() {
   if (Date.now() - wsPref.at > 4000) {
     const { settings } = await chrome.storage.local.get('settings').catch(() => ({}));
-    wsPref = { at: Date.now(), bg: settings?.workInBackground !== false, group: settings?.groupTabs !== false };
+    wsPref = {
+      at: Date.now(),
+      bg: settings?.workInBackground !== false,
+      group: settings?.groupTabs !== false,
+      collapseDone: !!settings?.collapseDoneGroups,
+    };
   }
   return wsPref;
 }
@@ -54,52 +187,252 @@ function cleanGroupTitle(title, max = 26) {
 }
 
 const GROUP_LOOK = {
-  idle: (title) => ({ title: title || t('group.idle'), color: 'orange' }),
+  idle: (title) => ({ title: title || tr('group.idle', 'Omni'), color: 'orange' }),
   running: (title) => ({ title: title || t('group.running'), color: 'orange' }),
   approval: (title) => ({ title: title ? `${title} ?` : t('group.approval'), color: 'yellow' }),
+  handoff: (title) => ({ title: title ? `${title} !` : tr('group.handoff', 'Omni · needs you'), color: 'yellow' }),
+  paused: (title) => ({ title: title ? `${title} · ⏸` : t('group.paused'), color: 'blue' }),
   done: (title) => ({ title: title ? `${title} ✓` : t('group.done'), color: 'green' }),
 };
+
+function groupLookFor(r) {
+  const st = r.state || 'running';
+  if (r.taskName) {
+    if (st === 'approval') return { title: `${r.taskName} · ?`, color: 'yellow' };
+    if (st === 'handoff') return { title: `${r.taskName} · !`, color: 'yellow' };
+    if (st === 'paused') return { title: `${r.taskName} · ⏸`, color: 'blue' };
+    if (st === 'done') return { title: `${r.taskName} ✓`, color: 'green' };
+    return { title: `${r.taskName} · …`, color: r.color || 'orange' };
+  }
+  return (GROUP_LOOK[st] || GROUP_LOOK.running)(r.title || '');
+}
 
 async function paintGroup(r) {
   if (r.groupId == null || !r.ownGroup || !chrome.tabGroups) return;
   try {
-    const look = GROUP_LOOK[r.state || 'running'] || GROUP_LOOK.running;
-    await chrome.tabGroups.update(r.groupId, look(r.title || ''));
+    await chrome.tabGroups.update(r.groupId, groupLookFor(r));
   } catch {
     r.groupId = null;
   }
 }
 
-// Put `tabId` into the run's group (creating the group on first use).
+function rememberTask(r, knownUrl = '') {
+  if (knownUrl && !/^about:blank|^chrome:\/\/newtab/i.test(knownUrl)) r.lastUrl = knownUrl;
+  if (r.groupId != null && r.ownGroup) {
+    ourGroups.add(r.groupId);
+    groupTasks.set(r.groupId, { taskKey: r.taskKey || '', taskName: r.taskName || '', color: r.color || 'orange' });
+  }
+  if (r.taskKey) {
+    const prev = tasks.get(r.taskKey);
+    tasks.set(r.taskKey, {
+      taskName: r.taskName,
+      groupId: r.groupId ?? null,
+      tabId: r.tabId ?? null,
+      color: r.color || 'orange',
+      lastUrl: r.lastUrl || prev?.lastUrl || '',
+      lastUsed: Date.now(),
+    });
+  }
+}
+
+async function findExistingTaskTab(taskKey, taskName) {
+  if (!taskKey) return null;
+  const saved = tasks.get(taskKey);
+  if (saved) {
+    if (Number.isInteger(saved.tabId)) {
+      const tab = await chrome.tabs.get(saved.tabId).catch(() => null);
+      if (tab) return { tab, groupId: tab.groupId !== -1 ? tab.groupId : saved.groupId, color: saved.color };
+    }
+    if (saved.groupId != null) {
+      const gTabs = await chrome.tabs.query({ groupId: saved.groupId }).catch(() => []);
+      if (gTabs.length) return { tab: gTabs[gTabs.length - 1], groupId: saved.groupId, color: saved.color };
+    }
+  }
+  if (chrome.tabGroups && taskName) {
+    const groups = await chrome.tabGroups.query({}).catch(() => []);
+    const low = taskName.toLowerCase();
+    const hit = groups.find((g) => {
+      const gt = (g.title || '').toLowerCase();
+      return gt === low || gt.startsWith(low + ' ·') || gt === low + ' ✓';
+    });
+    if (hit) {
+      const gTabs = await chrome.tabs.query({ groupId: hit.id }).catch(() => []);
+      if (gTabs.length) {
+        ourGroups.add(hit.id);
+        return { tab: gTabs[gTabs.length - 1], groupId: hit.id, color: saved?.color || hit.color || pickTaskColor(taskKey) };
+      }
+    }
+  }
+  return null;
+}
+
+async function findExistingUrlTab(rawUrl, preferredGroupId = null) {
+  if (!rawUrl) return null;
+  const targetNorm = normalizeUrl(rawUrl);
+  let targetUrlObj = null;
+  try {
+    targetUrlObj = new URL(/^[a-z][a-z0-9+.-]*:/i.test(rawUrl) ? rawUrl : 'https://' + rawUrl);
+  } catch {
+    return null;
+  }
+  const all = await chrome.tabs.query({ windowType: 'normal' }).catch(() => []);
+  // 1. Exact normalized URL match (prefer tab in the same task group).
+  const exact = all.filter((t) => normalizeUrl(t.url || t.pendingUrl) === targetNorm);
+  if (exact.length) {
+    return (preferredGroupId != null && exact.find((t) => t.groupId === preferredGroupId)) || exact[0];
+  }
+  // 2. Opening a site root when a tab for that origin is already open.
+  if ((targetUrlObj.pathname === '/' || targetUrlObj.pathname === '') && !targetUrlObj.search) {
+    const sameOrigin = all.find((t) => {
+      try {
+        return new URL(t.url || t.pendingUrl).origin.toLowerCase() === targetUrlObj.origin.toLowerCase();
+      } catch {
+        return false;
+      }
+    });
+    if (sameOrigin) return sameOrigin;
+  }
+  return null;
+}
+
+// Put `tabId` into the run's task-specific group (creating the group on first use).
 async function joinGroup(r, tabId = r.tabId) {
   if (!chrome.tabGroups || !(await workspacePrefs()).group) return;
   try {
     const tab = await chrome.tabs.get(tabId);
-    if (r.groupId != null && tab.groupId === r.groupId) return;
+    if (r.groupId != null && tab.groupId === r.groupId) {
+      rememberTask(r);
+      return;
+    }
     if (r.groupId != null) {
       try {
-        await chrome.tabGroups.get(r.groupId);
+        const g = await chrome.tabGroups.get(r.groupId);
+        // If the user dragged this tab to another Chrome window, create a matching group in the new window!
+        if (g.windowId !== tab.windowId) {
+          r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+          r.ownGroup = true;
+          ourGroups.add(r.groupId);
+          rememberTask(r, tab.url);
+          await paintGroup(r);
+          return;
+        }
         await chrome.tabs.group({ groupId: r.groupId, tabIds: [tabId] });
+        rememberTask(r, tab.url);
         return;
       } catch {
         r.groupId = null;
       }
     }
-    if (tab.groupId !== -1 && tab.groupId != null) {
-      // Already grouped: reuse an earlier Omni group, but never rename a group the user made.
+    const existingMeta = tab.groupId !== -1 && tab.groupId != null ? groupTasks.get(tab.groupId) : null;
+    const isOurGroup = tab.groupId !== -1 && tab.groupId != null && ourGroups.has(tab.groupId);
+    const sameTaskGroup = isOurGroup && (!r.taskKey || !existingMeta?.taskKey || existingMeta.taskKey === r.taskKey);
+
+    if (tab.groupId !== -1 && tab.groupId != null && !isOurGroup) {
+      // User's own manual group: keep it intact unless a dedicated task group was explicitly requested.
+      if (r.taskKey) {
+        r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+        r.ownGroup = true;
+        ourGroups.add(r.groupId);
+      } else {
+        r.groupId = tab.groupId;
+        r.ownGroup = false;
+      }
+    } else if (sameTaskGroup) {
       r.groupId = tab.groupId;
-      r.ownGroup = ourGroups.has(tab.groupId);
+      r.ownGroup = true;
     } else {
+      // Either ungrouped, or belongs to a DIFFERENT Omni task: create a dedicated task-specific group!
       r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
       r.ownGroup = true;
       ourGroups.add(r.groupId);
     }
+    rememberTask(r);
     await paintGroup(r);
   } catch {}
 }
 
+export async function activeRuns() {
+  await loadRuns();
+  const out = [];
+  for (const [key, r] of runs) {
+    const tab = await chrome.tabs.get(r.tabId).catch(() => null);
+    out.push({
+      run: key,
+      tabId: r.tabId,
+      windowId: tab?.windowId ?? null,
+      title: (tab?.title || tab?.url || '').replace(/^(?:🟠|🟡|⏸)\s+/, ''),
+      favIconUrl: tab?.favIconUrl || '',
+      groupId: r.groupId ?? null,
+      taskName: r.taskName || '',
+      agentName: r.agentName || 'Omni',
+      step: r.step || 0,
+      lastUrl: r.lastUrl || tab?.url || '',
+      state: r.state || 'running',
+      obstacles: Array.isArray(r.obstacles) ? r.obstacles : [],
+      mcp: !!r.mcp,
+    });
+  }
+  return out;
+}
+
+function broadcastRuns() {
+  activeRuns()
+    .then((list) => {
+      chrome.runtime.sendMessage({ type: 'runs-update', runs: list }).catch(() => {});
+      if (list.length > 0) {
+        const needsApproval = list.some((x) => x.state === 'approval');
+        const needsHandoff = list.some((x) => x.state === 'handoff');
+        const allPaused = list.every((x) => x.state === 'paused');
+        const badgeText = needsApproval ? '?' : needsHandoff ? '!' : allPaused ? '⏸' : list.length > 1 ? String(list.length) : '●';
+        const badgeColor = needsApproval || needsHandoff ? '#eab308' : allPaused ? '#3b82f6' : '#d97757';
+        chrome.action.setBadgeText({ text: badgeText }).catch(() => {});
+        chrome.action.setBadgeBackgroundColor({ color: badgeColor }).catch(() => {});
+      } else {
+        chrome.runtime.sendMessage({ type: 'runs-idle' }).catch(() => {});
+      }
+    })
+    .catch(() => {});
+}
+
+async function notifyIfAway(kind, r) {
+  if (!chrome.notifications || !Number.isInteger(r?.tabId)) return;
+  try {
+    const tab = await chrome.tabs.get(r.tabId).catch(() => null);
+    if (!tab) return;
+    const win = await chrome.windows.get(tab.windowId).catch(() => null);
+    // Don't disturb the user if they are already looking directly at this tab in a focused window.
+    if (tab.active && win?.focused) return;
+    const id = `omni-${kind}-${Date.now()}`;
+    notifTabs.set(id, tab.id);
+    const title = r.taskName ? `Omni · ${r.taskName}` : 'Omni Browser Agent';
+    const message = kind === 'approval' ? t('notif.approval') : t('notif.done');
+    await chrome.notifications.create(id, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title,
+      message,
+    });
+  } catch {}
+}
+
 function announce(key, r) {
-  chrome.runtime.sendMessage({ type: 'run-tab', run: key, tabId: r.tabId, state: r.state }).catch(() => {});
+  const payload = {
+    run: key,
+    tabId: r.tabId,
+    groupId: r.groupId ?? null,
+    taskName: r.taskName || '',
+    agentName: r.agentName || '',
+    state: r.state || 'running',
+    obstacles: Array.isArray(r.obstacles) ? r.obstacles : [],
+    mcp: !!r.mcp,
+  };
+  chrome.runtime.sendMessage({ type: 'run-tab', ...payload }).catch(() => {});
+  for (const fn of statusListeners) {
+    try {
+      fn(payload);
+    } catch {}
+  }
+  broadcastRuns();
 }
 
 async function activeTabOf(windowId) {
@@ -122,7 +455,7 @@ export async function ensurePanelGroup({ tabId, windowId, title = '' } = {}) {
   const tab = Number.isInteger(tabId)
     ? await chrome.tabs.get(tabId).catch(() => null)
     : await activeTabOf(windowId);
-  if (!tab) return null;
+  if (!tab || RESTRICTED.test(tab.url || tab.pendingUrl || '')) return null;
   const r = { tabId: tab.id, groupId: null, ownGroup: false, state: 'idle', title: cleanGroupTitle(title) };
   await joinGroup(r, tab.id);
   await paintGroup(r);
@@ -130,40 +463,125 @@ export async function ensurePanelGroup({ tabId, windowId, title = '' } = {}) {
   return { tabId: r.tabId, groupId: r.groupId };
 }
 
-// Start a run bound to `tabId` (or the active tab of `windowId`).
-export async function beginRun(key, { tabId, windowId, mcp = false, title = '' } = {}) {
+// Start a run bound to a task-specific tab & group. Reuses an existing tab for that task instead of opening a duplicate.
+export async function beginRun(key, { tabId, windowId, mcp = false, task = '', title = '', url = '', agentName = '' } = {}) {
   await loadRuns();
-  if (!Number.isInteger(tabId)) tabId = (await activeTabOf(windowId))?.id;
-  if (!Number.isInteger(tabId)) return null;
   const prev = runs.get(key);
+  const taskName = formatTaskName(task) || prev?.taskName || '';
+  const taskKey = taskKeyOf(taskName);
+  let color = prev?.color || pickTaskColor(taskKey);
+  let groupId = prev?.groupId ?? null;
+  let ownGroup = prev?.ownGroup ?? false;
+
+  // 1. If a tab already exists for this task, reuse it — never open a new tab on top of it!
+  //    If the user closed that task's tab earlier, automatically reopen its lastUrl!
+  const existingTask = taskKey ? await findExistingTaskTab(taskKey, taskName) : null;
+  const savedTask = taskKey ? tasks.get(taskKey) : null;
+  let lastUrl = prev?.lastUrl || savedTask?.lastUrl || '';
+  if (existingTask) {
+    tabId = existingTask.tab.id;
+    groupId = existingTask.groupId ?? groupId;
+    ownGroup = groupId != null ? ourGroups.has(groupId) || ownGroup : ownGroup;
+    color = existingTask.color || color;
+    if (existingTask.tab.url && !isBlankTab(existingTask.tab)) lastUrl = existingTask.tab.url;
+  } else if (url || savedTask?.lastUrl) {
+    const targetUrl = url || savedTask.lastUrl;
+    const existingUrl = await findExistingUrlTab(targetUrl, groupId);
+    if (existingUrl) {
+      tabId = existingUrl.id;
+      lastUrl = existingUrl.url || targetUrl;
+    } else if (!Number.isInteger(tabId) || savedTask?.lastUrl) {
+      const bg = (await workspacePrefs()).bg;
+      const fullUrl = /^[a-z][a-z0-9+.-]*:/i.test(targetUrl) ? targetUrl : 'https://' + targetUrl;
+      const created = await chrome.tabs.create({ url: fullUrl, active: !bg, ...(Number.isInteger(windowId) ? { windowId } : {}) });
+      await waitForLoad(created.id);
+      tabId = created.id;
+      lastUrl = fullUrl;
+      groupId = null;
+      ownGroup = false;
+    }
+  }
+
+  // 2. Fallback to active tab if no tabId resolved yet.
+  if (!Number.isInteger(tabId)) {
+    const act = await activeTabOf(windowId);
+    tabId = act?.id;
+  }
+  if (!Number.isInteger(tabId)) return null;
+
+  // 3. If starting a NEW task while the candidate tab belongs to a DIFFERENT *currently active* Omni task group,
+  //    open a fresh tab for this new task instead of colliding with the other running task.
+  if (taskKey && !existingTask) {
+    const cand = await chrome.tabs.get(tabId).catch(() => null);
+    if (cand && cand.groupId !== -1 && ourGroups.has(cand.groupId)) {
+      const meta = groupTasks.get(cand.groupId);
+      const otherRunning = [...runs.values()].some((o) => o.groupId === cand.groupId && o.taskKey && o.taskKey !== taskKey);
+      if (otherRunning && meta?.taskKey && meta.taskKey !== taskKey) {
+        const bg = (await workspacePrefs()).bg;
+        const created = await chrome.tabs.create({ active: !bg, windowId: cand.windowId });
+        tabId = created.id;
+        groupId = null;
+        ownGroup = false;
+      }
+    }
+  }
+
+  const boundTab = await chrome.tabs.get(tabId).catch(() => null);
+  if (boundTab?.url && !isBlankTab(boundTab)) lastUrl = boundTab.url;
   const r = {
     tabId,
-    groupId: prev?.groupId ?? null,
-    ownGroup: prev?.ownGroup ?? false,
+    groupId,
+    ownGroup,
     state: 'running',
     title: cleanGroupTitle(title) || prev?.title || '',
     lastUsed: Date.now(),
+    startedAt: prev?.startedAt || Date.now(),
+    step: prev?.step || 0,
     mcp,
+    agentName: agentName || prev?.agentName || '',
+    taskKey,
+    taskName,
+    color,
+    lastUrl,
+    obstacles: Array.isArray(prev?.obstacles) ? prev.obstacles : [],
   };
   runs.set(key, r);
   await joinGroup(r);
   await paintGroup(r);
+  rememberTask(r, lastUrl);
   saveRuns();
   announce(key, r);
-  return { tabId: r.tabId, groupId: r.groupId };
+  syncOverlay(key, r, 'start').catch(() => {});
+  return { tabId: r.tabId, groupId: r.groupId, taskName: r.taskName, lastUrl: r.lastUrl, reopened: !existingTask && !!savedTask?.lastUrl };
 }
 
 export async function endRun(key) {
   await loadRuns();
+  // Release any paused waiters so stopped runs never hang.
+  const p = pausedRuns.get(key);
+  if (p) {
+    p.paused = false;
+    for (const fn of p.waiters.splice(0)) fn();
+    pausedRuns.delete(key);
+  }
   const r = runs.get(key);
   if (!r) return;
   runs.delete(key);
+  const elapsed = Date.now() - (r.startedAt || Date.now());
   r.state = 'done';
   // Another run may still be working in the same group.
   const busy = [...runs.values()].some((o) => o.groupId != null && o.groupId === r.groupId);
-  if (!busy) await paintGroup(r);
+  if (!busy) {
+    await paintGroup(r);
+    if (r.groupId != null && r.ownGroup && (await workspacePrefs()).collapseDone && chrome.tabGroups) {
+      const gTabs = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
+      if (!gTabs.some((tb) => tb.active)) chrome.tabGroups.update(r.groupId, { collapsed: true }).catch(() => {});
+    }
+  }
   saveRuns();
   announce(key, r);
+  syncOverlay(key, r, 'stop').catch(() => {});
+  if (elapsed >= 8000) notifyIfAway('done', r).catch(() => {});
 }
 
 export async function setRunState(key, state) {
@@ -174,24 +592,55 @@ export async function setRunState(key, state) {
   await paintGroup(r);
   saveRuns();
   announce(key, r);
+  syncOverlay(key, r, 'state').catch(() => {});
+  if (state === 'approval') notifyIfAway('approval', r).catch(() => {});
 }
 
 export async function runInfo(key) {
   await loadRuns();
   const r = runs.get(key);
-  return r ? { tabId: r.tabId, groupId: r.groupId, state: r.state } : null;
+  return r ? { tabId: r.tabId, groupId: r.groupId, state: r.state, obstacles: Array.isArray(r.obstacles) ? r.obstacles : [] } : null;
+}
+
+async function updateRunObstacles(ctx, obstacles) {
+  if (!ctx?.run) return;
+  await loadRuns();
+  const r = runs.get(ctx.run);
+  if (!r) return;
+  const next = Array.isArray(obstacles) ? obstacles : [];
+  const prevJson = JSON.stringify(r.obstacles || []);
+  const nextJson = JSON.stringify(next);
+  let stateChanged = false;
+  if (next.length > 0 && r.state === 'running') {
+    r.state = 'handoff';
+    stateChanged = true;
+  } else if (next.length === 0 && r.state === 'handoff') {
+    r.state = 'running';
+    stateChanged = true;
+  }
+  if (prevJson === nextJson && !stateChanged) return;
+  r.obstacles = next;
+  if (stateChanged) await paintGroup(r);
+  saveRuns();
+  announce(ctx.run, r);
+  syncOverlay(ctx.run, r, 'state').catch(() => {});
 }
 
 // MCP clients have no explicit start/end: bind on first use, release after a quiet period.
-export async function touchMcpRun(key, { tabId, windowId } = {}) {
+export async function touchMcpRun(key, { tabId, windowId, task = '', agentName = '' } = {}) {
   await loadRuns();
   const r = runs.get(key);
   if (r) {
     r.lastUsed = Date.now();
+    if (agentName && !r.agentName) r.agentName = agentName;
+    if (task && taskKeyOf(task) && taskKeyOf(task) !== r.taskKey) {
+      await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName: agentName || r.agentName });
+      return;
+    }
     if (r.state !== 'running') await setRunState(key, 'running');
     return;
   }
-  await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true });
+  await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName });
 }
 
 setInterval(async () => {
@@ -205,10 +654,14 @@ setInterval(async () => {
 
 chrome.tabs.onReplaced.addListener((added, removed) => {
   for (const r of runs.values()) if (r.tabId === removed) r.tabId = added;
+  tabRefs.delete(removed);
   saveRuns();
 });
 
 chrome.tabs.onRemoved.addListener(async (tabId) => {
+  tabRefs.delete(tabId);
+  lastShot.delete(tabId);
+  lastPointer.delete(tabId);
   await loadRuns();
   for (const [key, r] of runs) {
     if (r.tabId !== tabId || r.groupId == null) continue;
@@ -217,9 +670,34 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
     if (rest.length) {
       r.tabId = rest[rest.length - 1].id;
       announce(key, r);
+      syncOverlay(key, r, 'start').catch(() => {});
     }
   }
   saveRuns();
+});
+
+// Automatically re-show the persistent Claude-style HUD & glow and track lastUrl after navigation on a working tab.
+chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
+  if (info.status === 'loading' && info.url) {
+    tabRefs.delete(tabId);
+  }
+  if (info.url || info.status === 'complete') {
+    await loadRuns();
+    let dirty = false;
+    const u = info.url || tab?.url || '';
+    for (const [key, r] of runs) {
+      if (r.tabId !== tabId) continue;
+      if (u && !isBlankTab({ url: u }) && r.lastUrl !== u) {
+        rememberTask(r, u);
+        dirty = true;
+      }
+      if (info.status === 'complete') {
+        syncOverlay(key, r, 'start').catch(() => {});
+        broadcastRuns();
+      }
+    }
+    if (dirty) saveRuns();
+  }
 });
 
 async function resolveTab(input, ctx) {
@@ -238,6 +716,34 @@ async function resolveTab(input, ctx) {
       try {
         return await chrome.tabs.get(r.tabId);
       } catch {
+        // User closed the working tab mid-run: seamlessly recover from same task group or reopen lastUrl!
+        if (r.groupId != null) {
+          const rest = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
+          if (rest.length) {
+            r.tabId = rest[rest.length - 1].id;
+            rememberTask(r, rest[rest.length - 1].url);
+            saveRuns();
+            announce(ctx.run, r);
+            syncOverlay(ctx.run, r, 'start').catch(() => {});
+            return rest[rest.length - 1];
+          }
+        }
+        const reopenUrl = r.lastUrl || (r.taskKey && tasks.get(r.taskKey)?.lastUrl) || '';
+        if (reopenUrl && /^https?:/i.test(reopenUrl)) {
+          const bg = (await workspacePrefs()).bg;
+          const reopened = await chrome.tabs.create({ url: reopenUrl, active: !bg, ...(Number.isInteger(ctx?.windowId) ? { windowId: ctx.windowId } : {}) });
+          await waitForLoad(reopened.id);
+          r.tabId = reopened.id;
+          r.groupId = null;
+          r.ownGroup = false;
+          await joinGroup(r, reopened.id);
+          await paintGroup(r);
+          rememberTask(r, reopenUrl);
+          saveRuns();
+          announce(ctx.run, r);
+          syncOverlay(ctx.run, r, 'start').catch(() => {});
+          return await chrome.tabs.get(reopened.id);
+        }
         throw new Error(`Your working tab (${r.tabId}) was closed. Open a new one with tabs_create, or pick one with tabs_list + tabs_switch.`);
       }
     }
@@ -253,39 +759,142 @@ function assertScriptable(tab) {
   }
 }
 
-async function inPage(tabId, func, args = [], world = 'ISOLATED') {
-  const [res] = await chrome.scripting.executeScript({ target: { tabId }, func, args, world });
-  if (res && res.error) throw new Error(res.error.message || String(res.error));
-  return res?.result;
+// Unified ref registry across frames per tab:
+// tabId -> { next: number, byRef: Map<string, { frameId, localRef, frameUrl, tag, role, name }>, byLocal: Map<string, string> }
+const tabRefs = new Map();
+
+function getTabRefState(tabId) {
+  let st = tabRefs.get(tabId);
+  if (!st) {
+    st = { next: 1, byRef: new Map(), byLocal: new Map() };
+    tabRefs.set(tabId, st);
+  }
+  return st;
+}
+
+function allocUnifiedRef(tabId, frameId, localRef, meta = {}) {
+  const st = getTabRefState(tabId);
+  const lk = `${frameId}:${localRef}`;
+  let uRef = st.byLocal.get(lk);
+  if (!uRef) {
+    uRef = 'e' + st.next++;
+    st.byLocal.set(lk, uRef);
+  }
+  st.byRef.set(uRef, {
+    frameId,
+    localRef,
+    frameUrl: meta.frameUrl || '',
+    tag: meta.tag || '',
+    role: meta.role || '',
+    name: meta.name || '',
+  });
+  return uRef;
+}
+
+function resolveRefEntry(tabId, ref) {
+  const entry = tabRefs.get(tabId)?.byRef.get(ref);
+  if (entry) return entry;
+  return { frameId: 0, localRef: ref, frameUrl: '', missing: true };
+}
+
+function dialogMessage(d) {
+  return `JavaScript ${d.type} dialog is open: "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.`;
+}
+
+function assertNoDialog(tabId) {
+  const d = sessions.get(tabId)?.dialog;
+  if (d) throw new Error(dialogMessage(d));
+}
+
+function raceWithDialog(tabId, promise, { timeoutMs = 0, throwOnDialog = true } = {}) {
+  const s = sessions.get(tabId);
+  if (s?.dialog) {
+    return throwOnDialog ? Promise.reject(new Error(dialogMessage(s.dialog))) : Promise.resolve({ dialogOpened: s.dialog });
+  }
+  let waiter = null;
+  let timer = null;
+  const cleanup = () => {
+    if (waiter && s?.dialogWaiters) s.dialogWaiters.delete(waiter);
+    if (timer) clearTimeout(timer);
+  };
+  const races = [promise];
+  if (s?.dialogWaiters) {
+    races.push(
+      new Promise((resolve, reject) => {
+        waiter = (dlg) => {
+          if (throwOnDialog) reject(new Error(dialogMessage(dlg)));
+          else resolve({ dialogOpened: dlg });
+        };
+        s.dialogWaiters.add(waiter);
+      }),
+    );
+  }
+  if (timeoutMs > 0) {
+    races.push(
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error('Operation timed out (a JavaScript dialog or frozen frame may be blocking the page).')), timeoutMs);
+      }),
+    );
+  }
+  return Promise.race(races).finally(cleanup);
+}
+
+async function inPage(tabId, func, args = [], world = 'ISOLATED', frameId = 0) {
+  assertNoDialog(tabId);
+  const target = frameId === 'all' ? { tabId, allFrames: true } : { tabId, frameIds: [frameId] };
+  const res = await raceWithDialog(tabId, chrome.scripting.executeScript({ target, func, args, world }), { timeoutMs: 15000 });
+  if (frameId === 'all') {
+    return (res || [])
+      .filter((r) => r && !r.error && r.result != null)
+      .map((r) => ({ frameId: r.frameId, frameUrl: r.result?.url || '', result: r.result }));
+  }
+  const first = res && res[0];
+  if (first && first.error) throw new Error(first.error.message || String(first.error));
+  return first?.result;
 }
 
 function waitForLoad(tabId, timeout = 15000) {
+  const s = sessions.get(tabId);
+  if (s?.dialog) return Promise.resolve({ dialogOpened: s.dialog });
   return new Promise((resolve) => {
     let done = false;
-    const finish = () => {
+    let waiter = null;
+    const finish = (extra) => {
       if (done) return;
       done = true;
       chrome.tabs.onUpdated.removeListener(listener);
+      if (waiter && s?.dialogWaiters) s.dialogWaiters.delete(waiter);
       clearTimeout(timer);
-      resolve();
+      resolve(extra);
     };
     const listener = (id, info) => {
       if (id === tabId && info.status === 'complete') finish();
     };
-    const timer = setTimeout(finish, timeout);
+    if (s?.dialogWaiters) {
+      waiter = (dlg) => finish({ dialogOpened: dlg });
+      s.dialogWaiters.add(waiter);
+    }
+    const timer = setTimeout(() => finish(), timeout);
     chrome.tabs.onUpdated.addListener(listener);
-    chrome.tabs.get(tabId).then((t) => {
-      if (t.status === 'complete') setTimeout(finish, 50);
-    }).catch(finish);
+    chrome.tabs
+      .get(tabId)
+      .then((t) => {
+        if (t.status === 'complete') setTimeout(() => finish(), 50);
+      })
+      .catch(() => finish());
   });
 }
 
 // ---------------------------------------------------------------- debugger
 
-const sessions = new Map(); // tabId -> { console: [], lastUsed }
+const sessions = new Map(); // tabId -> { console: [], network: [], reqById: Map, dialog: null, dialogWaiters: Set, navigatedWithinDocUrl: null, lastUsed }
 const lastShot = new Map(); // tabId -> { imgW, imgH, cssW, cssH }
 
-chrome.debugger.onDetach.addListener((src) => sessions.delete(src.tabId));
+chrome.debugger.onDetach.addListener((src) => {
+  const s = sessions.get(src.tabId);
+  if (s?.dialogWaiters) s.dialogWaiters.clear();
+  sessions.delete(src.tabId);
+});
 chrome.debugger.onEvent.addListener((src, method, params) => {
   const s = sessions.get(src.tabId);
   if (!s) return;
@@ -300,6 +909,46 @@ chrome.debugger.onEvent.addListener((src, method, params) => {
     entry = { level: 'error', text: (d.exception && d.exception.description) || d.text || 'Uncaught exception' };
   } else if (method === 'Log.entryAdded') {
     entry = { level: params.entry.level, text: `${params.entry.text}${params.entry.url ? ' (' + params.entry.url + ')' : ''}` };
+  } else if (method === 'Network.requestWillBeSent') {
+    const req = {
+      id: params.requestId,
+      method: params.request?.method || 'GET',
+      url: params.request?.url || '',
+      type: params.type || '',
+      status: null,
+      error: null,
+      time: Date.now(),
+    };
+    s.network.push(req);
+    s.reqById.set(params.requestId, req);
+    if (s.network.length > 250) {
+      const old = s.network.shift();
+      if (old) s.reqById.delete(old.id);
+    }
+  } else if (method === 'Network.responseReceived') {
+    const req = s.reqById.get(params.requestId);
+    if (req) {
+      req.status = params.response?.status ?? null;
+      req.statusText = params.response?.statusText || '';
+      req.mimeType = params.response?.mimeType || '';
+    }
+  } else if (method === 'Network.loadingFailed') {
+    const req = s.reqById.get(params.requestId);
+    if (req) req.error = params.errorText || 'failed';
+  } else if (method === 'Page.javascriptDialogOpening') {
+    s.dialog = { type: params.type, message: params.message, defaultPrompt: params.defaultPrompt || '', url: params.url || '' };
+    if (s.dialogWaiters?.size) {
+      for (const fn of [...s.dialogWaiters]) {
+        try {
+          fn(s.dialog);
+        } catch {}
+      }
+      s.dialogWaiters.clear();
+    }
+  } else if (method === 'Page.javascriptDialogClosed') {
+    s.dialog = null;
+  } else if (method === 'Page.navigatedWithinDocument') {
+    s.navigatedWithinDocUrl = params.url || null;
   }
   if (entry) {
     entry.time = Date.now();
@@ -315,17 +964,38 @@ async function attach(tabId) {
     return;
   }
   await chrome.debugger.attach({ tabId }, '1.3');
-  sessions.set(tabId, { console: [], lastUsed: Date.now() });
+  sessions.set(tabId, { console: [], network: [], reqById: new Map(), dialog: null, dialogWaiters: new Set(), navigatedWithinDocUrl: null, lastUsed: Date.now() });
   await cdp(tabId, 'Runtime.enable').catch(() => {});
   await cdp(tabId, 'Log.enable').catch(() => {});
+  await cdp(tabId, 'Page.enable').catch(() => {});
+  await cdp(tabId, 'Network.enable').catch(() => {});
   // The working tab is often in the background: make the page behave as if focused (menus that close on blur,
   // focus-dependent widgets) and keep Chrome from freezing it while the agent works.
   await cdp(tabId, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
   await cdp(tabId, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
 }
 
-function cdp(tabId, method, params = {}) {
-  return chrome.debugger.sendCommand({ tabId }, method, params);
+// Send a CDP command; automatically re-attaches once if Chrome silently detached the debugger.
+async function cdp(tabId, method, params = {}) {
+  if (method !== 'Page.handleJavaScriptDialog' && sessions.get(tabId)?.dialog) {
+    throw new Error(dialogMessage(sessions.get(tabId).dialog));
+  }
+  const send = () => chrome.debugger.sendCommand({ tabId }, method, params);
+  const run = async () => {
+    try {
+      return await send();
+    } catch (e) {
+      const msg = String(e?.message || e);
+      if (/not attached|detached|Session with given id/i.test(msg)) {
+        sessions.delete(tabId);
+        await attach(tabId);
+        return await send();
+      }
+      throw e;
+    }
+  };
+  if (method === 'Page.handleJavaScriptDialog' || method.endsWith('.enable')) return run();
+  return raceWithDialog(tabId, run());
 }
 
 // Detach idle sessions so the "debugging" bar disappears when the agent is idle.
@@ -492,14 +1162,16 @@ async function pressCombo(tabId, combo) {
 
 function pageReadTree(opts) {
   const S = (window.__omni = window.__omni || { next: 1, byId: new Map(), byEl: new WeakMap() });
-  const refFor = (el) => {
+  const refMeta = [];
+  const refFor = (el, role = '', name = '') => {
     let id = S.byEl.get(el);
     if (!id) {
       id = 'e' + S.next++;
       S.byEl.set(el, id);
     }
     S.byId.set(id, new WeakRef(el));
-    return id;
+    refMeta.push({ localRef: id, tag: el.tagName.toLowerCase(), role, name });
+    return `__OMNI_REF_${id}__`;
   };
   const maxChars = opts.maxChars || 30000;
   const mode = opts.mode || 'all';
@@ -508,6 +1180,7 @@ function pageReadTree(opts) {
   const out = [];
   let size = 0;
   let truncated = false;
+  const visitedNodes = new WeakSet();
   const SKIP = new Set(['SCRIPT', 'STYLE', 'NOSCRIPT', 'TEMPLATE', 'META', 'LINK', 'HEAD']);
   const INTERACTIVE_ROLES = new Set([
     'button', 'link', 'checkbox', 'radio', 'tab', 'menuitem', 'menuitemcheckbox', 'menuitemradio', 'option',
@@ -521,6 +1194,53 @@ function pageReadTree(opts) {
     s = (s || '').replace(/\s+/g, ' ').trim();
     return s.length > n ? s.slice(0, n - 1) + '…' : s;
   };
+  const rootOf = (el) => {
+    try {
+      return el.getRootNode ? el.getRootNode() : document;
+    } catch {
+      return document;
+    }
+  };
+  const deepQueryAll = (root, selector) => {
+    const res = [];
+    const seenRoots = new Set();
+    const visit = (r) => {
+      if (!r || seenRoots.has(r)) return;
+      seenRoots.add(r);
+      if (r.querySelectorAll) {
+        try {
+          for (const el of r.querySelectorAll(selector)) res.push(el);
+        } catch {}
+        for (const el of r.querySelectorAll('*')) {
+          if (el.shadowRoot) visit(el.shadowRoot);
+        }
+      }
+    };
+    visit(root);
+    return res;
+  };
+  const deepElementFromPoint = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    let guard = 0;
+    while (el && el.shadowRoot && guard++ < 20) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const deepContains = (ancestor, node) => {
+    if (!ancestor || !node) return false;
+    let cur = node;
+    let guard = 0;
+    while (cur && guard++ < 100) {
+      if (cur === ancestor) return true;
+      if (cur.assignedSlot) cur = cur.assignedSlot;
+      else cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return false;
+  };
+  const isFileInput = (el) => el.tagName === 'INPUT' && (el.type || '').toLowerCase() === 'file';
   function implicitRole(el) {
     const t = el.tagName;
     switch (t) {
@@ -563,14 +1283,17 @@ function pageReadTree(opts) {
   function accName(el, role) {
     const aria = el.getAttribute('aria-label');
     if (aria) return clean(aria);
+    const root = rootOf(el);
+    const byId = (id) => (root && root.getElementById ? root.getElementById(id) : null) || document.getElementById(id);
     const lb = el.getAttribute('aria-labelledby');
     if (lb) {
-      const t = lb.split(/\s+/).map((id) => document.getElementById(id)?.innerText || '').join(' ');
+      const t = lb.split(/\s+/).map((id) => byId(id)?.innerText || '').join(' ');
       if (t.trim()) return clean(t);
     }
     if (el.tagName === 'INPUT' || el.tagName === 'TEXTAREA' || el.tagName === 'SELECT') {
       if (el.id) {
-        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        const sel = `label[for="${CSS.escape(el.id)}"]`;
+        const l = (root && root.querySelector ? root.querySelector(sel) : null) || document.querySelector(sel);
         if (l && l.innerText.trim()) return clean(l.innerText);
       }
       const pl = el.closest('label');
@@ -588,12 +1311,26 @@ function pageReadTree(opts) {
     return '';
   }
   function visible(el) {
+    if (isFileInput(el)) return true;
     const cs = getComputedStyle(el);
     if (cs.display === 'contents') return true;
     if (cs.display === 'none' || cs.visibility === 'hidden') return false;
     const r = el.getBoundingClientRect();
     if (r.width === 0 && r.height === 0 && cs.overflow !== 'visible') return false;
     return true;
+  }
+  function scrollHint(el) {
+    if (el === document.body || el === document.documentElement) return '';
+    const cs = getComputedStyle(el);
+    const r = el.getBoundingClientRect();
+    if (r.width < 100 || r.height < 80) return '';
+    const yOk = ['auto', 'scroll', 'overlay'].includes(cs.overflowY) && el.scrollHeight > el.clientHeight + 20;
+    const xOk = ['auto', 'scroll', 'overlay'].includes(cs.overflowX) && el.scrollWidth > el.clientWidth + 20;
+    if (!yOk && !xOk) return '';
+    const parts = ['scrollable'];
+    if (yOk) parts.push(`y=${Math.round(el.scrollTop)}/${el.scrollHeight}`);
+    if (xOk) parts.push(`x=${Math.round(el.scrollLeft)}/${el.scrollWidth}`);
+    return parts.join(' ');
   }
   function isInteractive(el, role) {
     if (INTERACTIVE_ROLES.has(role)) return true;
@@ -627,7 +1364,7 @@ function pageReadTree(opts) {
     }
     push('  '.repeat(Math.min(depth, 20)) + line);
   }
-  function describe(el, role, name) {
+  function describe(el, role, name, extraScroll = '') {
     let line = `- ${role || el.tagName.toLowerCase()}`;
     if (name) line += ` "${name.replace(/"/g, "'")}"`;
     const extras = [];
@@ -645,52 +1382,157 @@ function pageReadTree(opts) {
       else if (el.isContentEditable && el.innerText.trim()) extras.push(`value="${clean(el.innerText, 80)}"`);
       if (el.type && el.tagName === 'INPUT' && !['text', 'password'].includes(el.type)) extras.push('type=' + el.type);
     }
+    if (isFileInput(el)) {
+      if (el.accept) extras.push('accept=' + clean(el.accept, 40));
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      if (cs.display === 'none' || cs.visibility === 'hidden' || r.width === 0 || r.height === 0) extras.push('hidden');
+    }
     if (role === 'checkbox' || role === 'radio' || role === 'switch') {
       extras.push(el.checked || el.getAttribute('aria-checked') === 'true' ? 'checked' : 'unchecked');
     }
     if (el.disabled || el.getAttribute('aria-disabled') === 'true') extras.push('disabled');
     if (el.getAttribute('aria-expanded')) extras.push('expanded=' + el.getAttribute('aria-expanded'));
-    if (role === 'iframe') extras.push('src=' + clean(el.src, 80));
+    if (role === 'iframe') {
+      const rawSrc = el.getAttribute('src') || '';
+      let resolved = el.src || rawSrc;
+      try {
+        if (el.contentWindow) resolved = el.contentWindow.location.href || resolved;
+      } catch {}
+      if (resolved) extras.push('src=' + clean(resolved, 120));
+    }
+    if (extraScroll) extras.push(extraScroll);
     if (extras.length) line += ' ' + extras.join(' ');
     return line;
   }
+  function visitNode(child, depth, quiet) {
+    if (truncated || !child) return;
+    if (child.nodeType === 3) {
+      if (mode === 'all') {
+        const t = clean(child.textContent, 200);
+        if (t && !quiet) emit(depth, `- text "${t.replace(/"/g, "'")}"`);
+      }
+      return;
+    }
+    if (child.nodeType !== 1) return;
+    const el = child;
+    if (visitedNodes.has(el)) return;
+    visitedNodes.add(el);
+    if (SKIP.has(el.tagName)) return;
+    if (el.tagName === 'OMNI-AGENT-OVERLAY') return;
+    if (el.tagName === 'svg' || el.tagName === 'SVG') {
+      const n = el.getAttribute('aria-label');
+      if (n && mode !== 'interactive') emit(depth, `- img "${clean(n)}"`);
+      return;
+    }
+    if (el.tagName === 'SLOT') {
+      const assigned = typeof el.assignedNodes === 'function' ? el.assignedNodes({ flatten: true }) : [];
+      if (assigned.length) {
+        for (const n of assigned) visitNode(n, depth, quiet);
+      } else {
+        walk(el, depth, quiet);
+      }
+      return;
+    }
+    if (!visible(el)) {
+      // Even inside a hidden wrapper, expose any hidden <input type="file"> so upload_file can target it.
+      for (const fi of deepQueryAll(el, 'input[type="file"]')) {
+        if (visitedNodes.has(fi)) continue;
+        visitedNodes.add(fi);
+        const fRole = implicitRole(fi) || 'textbox';
+        const fName = accName(fi, fRole);
+        emit(depth, `${describe(fi, fRole, fName)} [ref=${refFor(fi, fRole, fName)}]`);
+      }
+      return;
+    }
+    const role = (el.getAttribute('role') || '').split(' ')[0] || implicitRole(el);
+    const interactive = isInteractive(el, role);
+    const name = accName(el, role);
+    const sc = mode !== 'find' ? scrollHint(el) : '';
+    let shown = false;
+    if (interactive) {
+      emit(depth, `${describe(el, role || 'generic', name, sc)} [ref=${refFor(el, role || 'generic', name)}]`);
+      shown = true;
+    } else if ((mode !== 'interactive' && STRUCT_ROLES.has(role) && (name || !['img', 'cell', 'row', 'listitem'].includes(role))) || sc) {
+      const rLabel = role || (sc ? 'region' : 'generic');
+      emit(depth, `${describe(el, rLabel, name, sc)} [ref=${refFor(el, rLabel, name)}]`);
+      shown = true;
+    }
+    const namedLeaf = shown && name && (interactive || role === 'heading');
+    if (namedLeaf && el.children.length === 0 && !el.shadowRoot) return;
+    const q = quiet || namedLeaf;
+    const nextDepth = depth + (shown ? 1 : 0);
+    if (el.shadowRoot) {
+      // Walk shadowRoot (which projects light-DOM children via <slot>.assignedNodes) and skip raw light children.
+      walk(el.shadowRoot, nextDepth, q);
+      return;
+    }
+    walk(el, nextDepth, q);
+  }
   function walk(node, depth, quiet) {
-    if (truncated) return;
+    if (truncated || !node) return;
     for (let child = node.firstChild; child; child = child.nextSibling) {
       if (truncated) return;
-      if (child.nodeType === 3) {
-        if (mode === 'all') {
-          const t = clean(child.textContent, 200);
-          if (t && !quiet) emit(depth, `- text "${t.replace(/"/g, "'")}"`);
+      visitNode(child, depth, quiet);
+    }
+  }
+  // Priority scan: detect visible blocking modals, popups, and cookie banners FIRST (piercing Shadow DOM + non-semantic overlays).
+  const modalEls = [];
+  if (mode !== 'find') {
+    const seen = new Set();
+    const candidates = deepQueryAll(
+      document,
+      'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="modal" i], [class*="modal" i], [id*="popup" i], [class*="popup" i], [id*="overlay" i], [class*="overlay" i], [id*="onetrust" i], [class*="cmp" i]',
+    );
+    // Also check non-semantic fixed/sticky high-zIndex backdrops or center-covering overlays.
+    for (const el of deepQueryAll(document, '*')) {
+      if (el.tagName === 'OMNI-AGENT-OVERLAY') continue;
+      const cs = getComputedStyle(el);
+      if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+      const z = Number(cs.zIndex);
+      if (!Number.isFinite(z) || z < 100) continue;
+      const r = el.getBoundingClientRect();
+      const area = r.width * r.height;
+      const vpArea = Math.max(1, innerWidth * innerHeight);
+      if (area >= vpArea * 0.35 || (r.left <= innerWidth / 2 && r.right >= innerWidth / 2 && r.top <= innerHeight / 2 && r.bottom >= innerHeight / 2)) {
+        candidates.push(el);
+      }
+    }
+    const centerEl = deepElementFromPoint(Math.round(innerWidth / 2), Math.round(innerHeight / 2));
+    if (centerEl) {
+      let cur = centerEl;
+      let g = 0;
+      while (cur && g++ < 30) {
+        if (cur.nodeType === 1 && cur.tagName !== 'HTML' && cur.tagName !== 'BODY' && cur.tagName !== 'OMNI-AGENT-OVERLAY') {
+          const cs = getComputedStyle(cur);
+          if (cs.position === 'fixed' && (Number(cs.zIndex) >= 50 || cs.zIndex === 'auto')) candidates.push(cur);
         }
-        continue;
+        cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
       }
-      if (child.nodeType !== 1) continue;
-      const el = child;
-      if (SKIP.has(el.tagName)) continue;
-      if (el.tagName === 'svg' || el.tagName === 'SVG') {
-        const n = el.getAttribute('aria-label');
-        if (n && mode !== 'interactive') emit(depth, `- img "${clean(n)}"`);
-        continue;
+    }
+    for (const el of candidates) {
+      if (!el || el.tagName === 'OMNI-AGENT-OVERLAY' || seen.has(el) || !visible(el)) continue;
+      const cs = getComputedStyle(el);
+      const r = el.getBoundingClientRect();
+      const isModalAttr = el.tagName === 'DIALOG' || el.getAttribute('aria-modal') === 'true' || /^(dialog|alertdialog)$/i.test(el.getAttribute('role') || '');
+      const isFloating = (cs.position === 'fixed' || cs.position === 'sticky') && (Number(cs.zIndex) >= 50 || cs.zIndex === 'auto');
+      if (!isModalAttr && !isFloating) continue;
+      if (r.width < 120 || r.height < 50) continue;
+      if ([...seen].some((p) => deepContains(p, el))) continue;
+      seen.add(el);
+      modalEls.push(el);
+      if (modalEls.length >= 3) break;
+    }
+    if (modalEls.length) {
+      push('⚠️ ACTIVE POPUP / MODAL DETECTED (handle or call dismiss_popups first):');
+      for (const m of modalEls) {
+        const role = m.getAttribute('role') || (m.tagName === 'DIALOG' ? 'dialog' : 'modal');
+        const name = accName(m, role);
+        push(`  - ${describe(m, role, name)} [ref=${refFor(m, role, name)}]`);
+        if (m.shadowRoot) walk(m.shadowRoot, 2, false);
+        else walk(m, 2, false);
       }
-      if (!visible(el)) continue;
-      const role = (el.getAttribute('role') || '').split(' ')[0] || implicitRole(el);
-      const interactive = isInteractive(el, role);
-      const name = accName(el, role);
-      let shown = false;
-      if (interactive) {
-        emit(depth, `${describe(el, role || 'generic', name)} [ref=${refFor(el)}]`);
-        shown = true;
-      } else if (mode !== 'interactive' && STRUCT_ROLES.has(role) && (name || !['img', 'cell', 'row', 'listitem'].includes(role))) {
-        emit(depth, `${describe(el, role, name)} [ref=${refFor(el)}]`);
-        shown = true;
-      }
-      // Elements whose name already contains their text don't repeat text children.
-      const namedLeaf = shown && name && (interactive || role === 'heading');
-      if (namedLeaf && el.children.length === 0) continue;
-      const q = quiet || namedLeaf;
-      if (el.shadowRoot) walk(el.shadowRoot, depth + (shown ? 1 : 0), q);
-      walk(el, depth + (shown ? 1 : 0), q);
+      push('--- PAGE CONTENT ---');
     }
   }
   walk(document.body || document.documentElement, 0, false);
@@ -700,6 +1542,7 @@ function pageReadTree(opts) {
     tree: out.join('\n'),
     truncated,
     found,
+    refs: refMeta,
     viewport: {
       width: innerWidth,
       height: innerHeight,
@@ -709,28 +1552,212 @@ function pageReadTree(opts) {
   };
 }
 
+function pageDetectObstacles() {
+  const obstacles = [];
+  const seenKinds = new Set();
+  const add = (kind, detail) => {
+    if (seenKinds.has(kind)) return;
+    seenKinds.add(kind);
+    obstacles.push({ kind, detail });
+  };
+  const deepQueryAll = (root, selector) => {
+    const res = [];
+    const seen = new Set();
+    const visit = (r) => {
+      if (!r || seen.has(r)) return;
+      seen.add(r);
+      if (r.querySelectorAll) {
+        try {
+          for (const el of r.querySelectorAll(selector)) res.push(el);
+        } catch {}
+        for (const el of r.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return res;
+  };
+  const isVis = (el) => {
+    if (!el || !el.isConnected) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 0 && r.height > 0;
+  };
+  const deepClosest = (el, selector) => {
+    let cur = el;
+    let g = 0;
+    while (cur && g++ < 40) {
+      if (cur.nodeType === 1 && cur.matches && cur.matches(selector)) return cur;
+      cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return null;
+  };
+
+  // 1. CAPTCHA detection (ignore tiny non-blocking reCAPTCHA v3 badge iframes unless a challenge/blocking overlay is visible)
+  const CAPTCHA_RE = /recaptcha|hcaptcha|challenges\.cloudflare\.com|turnstile|arkoselabs|funcaptcha|cf-challenge-running/i;
+  const isRecaptchaV3Badge = (el) => {
+    if (el.tagName === 'IFRAME') {
+      const r = el.getBoundingClientRect();
+      const src = String(el.src || '');
+      if (r.width <= 265 && r.height <= 75 && /\/recaptcha\/.*\/anchor/i.test(src)) return true;
+    }
+    if (deepClosest(el, '.grecaptcha-badge')) return true;
+    return false;
+  };
+  for (const el of deepQueryAll(document, 'iframe, [data-sitekey], #cf-challenge-running, [id*="captcha" i], [class*="captcha" i], [title*="captcha" i], [src*="captcha" i]')) {
+    if (!isVis(el) && el.id !== 'cf-challenge-running') continue;
+    if (isRecaptchaV3Badge(el)) continue;
+    const sig = [el.src, el.id, el.className, el.title, el.getAttribute('data-sitekey') ? 'sitekey' : ''].filter(Boolean).join(' ');
+    if (CAPTCHA_RE.test(sig) || el.getAttribute('data-sitekey')) {
+      add('captcha', 'CAPTCHA / bot verification widget detected');
+      break;
+    }
+  }
+  if (!seenKinds.has('captcha')) {
+    const bodyText = (document.body?.innerText || '').slice(0, 4000);
+    if (/\b(verify you are human|i'?m not a robot|security check|bot check|ben robot değilim)\b/i.test(bodyText)) {
+      const hasChallengeFrame = deepQueryAll(document, 'iframe, input[type="checkbox"], button').some(isVis);
+      if (hasChallengeFrame) add('captcha', 'Human verification / bot check detected');
+    }
+  }
+
+  // 2. 2FA / OTP detection
+  const otpInputs = deepQueryAll(document, 'input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="2fa" i], input[id*="2fa" i], input[aria-label*="code" i], input[placeholder*="code" i], input[placeholder*="kod" i]').filter(isVis);
+  if (otpInputs.some((i) => i.autocomplete === 'one-time-code')) {
+    add('2fa', 'One-time verification code (2FA/OTP) required');
+  } else if (otpInputs.length > 0) {
+    const txt = (document.body?.innerText || '').slice(0, 4000);
+    if (/(two-factor|2fa|verification code|one-time code|authenticator|doğrulama kodu)/i.test(txt)) {
+      add('2fa', 'Two-factor authentication code required');
+    }
+  }
+
+  // 3. Primary / blocking Login wall detection (avoid header/nav/footer sign-in widgets)
+  const pwInputs = deepQueryAll(document, 'input[type="password"]').filter(isVis);
+  if (pwInputs.length > 0) {
+    const authUrl = /(^|[\/?&#])(login|signin|sign-in|auth|sso|oauth|giris)([\/?&#]|$)/i.test(location.href);
+    const bodyLen = (document.body?.innerText || '').trim().length;
+    for (const pw of pwInputs) {
+      const inHeaderNav = !!deepClosest(pw, 'header, nav, footer, aside');
+      const inModal = !!deepClosest(pw, 'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"]');
+      const fixedBox = (() => {
+        let cur = pw;
+        let g = 0;
+        while (cur && g++ < 25) {
+          if (cur.nodeType === 1) {
+            const cs = getComputedStyle(cur);
+            if (cs.position === 'fixed') {
+              const r = cur.getBoundingClientRect();
+              if (r.width * r.height >= innerWidth * innerHeight * 0.25) return true;
+            }
+          }
+          cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+        }
+        return false;
+      })();
+      const formOrMain = deepClosest(pw, 'form, [role="dialog"], [aria-modal="true"]') || pw;
+      const fr = formOrMain.getBoundingClientRect();
+      const dominates = !inHeaderNav && (bodyLen < 2500 || fr.width * fr.height >= innerWidth * innerHeight * 0.2);
+      if (inModal || fixedBox || (authUrl && !inHeaderNav) || dominates) {
+        add('login', 'Login / password authentication wall detected');
+        break;
+      }
+    }
+  }
+  return { url: location.href, obstacles };
+}
+
 function pageResolveRef(ref, doScroll) {
   const S = window.__omni;
   const el = S && S.byId.get(ref) && S.byId.get(ref).deref();
   if (!el || !el.isConnected) return { error: `Ref ${ref} not found or stale. Call read_page or find again.` };
   if (doScroll) el.scrollIntoView({ block: 'center', inline: 'center', behavior: 'instant' });
   const r = el.getBoundingClientRect();
+  const cx = Math.round(r.left + r.width / 2);
+  const cy = Math.round(r.top + r.height / 2);
+  const deepElementFromPoint = (x, y) => {
+    let top = document.elementFromPoint(x, y);
+    let guard = 0;
+    while (top && top.shadowRoot && guard++ < 20) {
+      const inner = top.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === top) break;
+      top = inner;
+    }
+    return top;
+  };
+  const deepContains = (ancestor, node) => {
+    if (!ancestor || !node) return false;
+    let cur = node;
+    let guard = 0;
+    while (cur && guard++ < 100) {
+      if (cur === ancestor) return true;
+      if (cur.assignedSlot) cur = cur.assignedSlot;
+      else cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return false;
+  };
+  let obscuredBy = '';
+  try {
+    const topEl = deepElementFromPoint(cx, cy);
+    if (topEl && topEl !== el && !deepContains(el, topEl) && !deepContains(topEl, el)) {
+      const blocker = topEl.closest('dialog, [role="dialog"], [role="alertdialog"], [aria-modal="true"], [class*="modal" i], [class*="popup" i], [class*="cookie" i], [class*="overlay" i]') || topEl;
+      obscuredBy = `<${blocker.tagName.toLowerCase()}> "${(blocker.getAttribute('aria-label') || blocker.innerText || blocker.className || '').replace(/\s+/g, ' ').trim().slice(0, 60)}"`;
+    }
+  } catch {}
+  let sameOriginOffset = null;
+  try {
+    if (window !== window.top) {
+      let ox = 0;
+      let oy = 0;
+      let w = window;
+      let ok = true;
+      let g = 0;
+      while (w !== w.top && g++ < 15) {
+        const fe = w.frameElement;
+        if (!fe) {
+          ok = false;
+          break;
+        }
+        if (doScroll) fe.scrollIntoView({ block: 'nearest', inline: 'nearest', behavior: 'instant' });
+        const fr = fe.getBoundingClientRect();
+        const fcs = w.parent.getComputedStyle(fe);
+        ox += fr.left + (parseFloat(fcs.borderLeftWidth) || 0) + (parseFloat(fcs.paddingLeft) || 0);
+        oy += fr.top + (parseFloat(fcs.borderTopWidth) || 0) + (parseFloat(fcs.paddingTop) || 0);
+        w = w.parent;
+      }
+      if (ok) sameOriginOffset = { x: Math.round(ox), y: Math.round(oy) };
+    } else {
+      sameOriginOffset = { x: 0, y: 0 };
+    }
+  } catch {
+    sameOriginOffset = null;
+  }
   const labelled = el.labels && el.labels[0] ? el.labels[0].innerText : '';
   const own = /^(checkbox|radio)$/i.test(el.type || '') ? '' : el.value;
   const name = (el.getAttribute('aria-label') || labelled || el.innerText || own || el.title || el.alt || '').replace(/\s+/g, ' ').trim().slice(0, 80);
   return {
-    x: Math.round(r.left + r.width / 2),
-    y: Math.round(r.top + r.height / 2),
+    x: cx,
+    y: cy,
     w: r.width,
     h: r.height,
+    rect: { left: Math.round(r.left), top: Math.round(r.top), width: Math.round(r.width), height: Math.round(r.height) },
     tag: el.tagName.toLowerCase(),
     name,
+    obscuredBy,
     inViewport: r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth,
+    sameOriginOffset,
+    frameSize: { w: innerWidth, h: innerHeight },
   };
 }
 
 function pageDescribePoint(x, y) {
-  const el = document.elementFromPoint(x, y);
+  let el = document.elementFromPoint(x, y);
+  let guard = 0;
+  while (el && el.shadowRoot && guard++ < 20) {
+    const inner = el.shadowRoot.elementFromPoint(x, y);
+    if (!inner || inner === el) break;
+    el = inner;
+  }
   if (!el) return null;
   const t = el.closest('button, a, input, select, textarea, [role], label') || el;
   return {
@@ -744,7 +1771,15 @@ function pageFallbackClick(ref, x, y) {
   if (ref) {
     const S = window.__omni;
     el = S && S.byId.get(ref) && S.byId.get(ref).deref();
-  } else el = document.elementFromPoint(x, y);
+  } else {
+    el = document.elementFromPoint(x, y);
+    let guard = 0;
+    while (el && el.shadowRoot && guard++ < 20) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+  }
   if (!el) return false;
   el.focus && el.focus();
   el.click();
@@ -771,7 +1806,11 @@ function pageFocusRef(ref, clear) {
 }
 
 function pageInsertTextFallback(txt) {
-  const el = document.activeElement;
+  let el = document.activeElement;
+  let g = 0;
+  while (el && el.shadowRoot && el.shadowRoot.activeElement && g++ < 20) {
+    el = el.shadowRoot.activeElement;
+  }
   if (!el) return false;
   if ('value' in el) {
     const proto = el.tagName === 'TEXTAREA' ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -832,8 +1871,10 @@ function pageSetValue(ref, value) {
 
 function pageText(maxChars) {
   const root = document.querySelector('main, article, [role="main"]') || document.body;
-  let t = (root.innerText || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
-  if (root !== document.body && t.length < 400) t = (document.body.innerText || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  let t = (root ? root.innerText || '' : '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  if (root !== document.body && document.body && t.length < 400) {
+    t = (document.body.innerText || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
+  }
   return { title: document.title, url: location.href, text: t.slice(0, maxChars), truncated: t.length > maxChars, total: t.length };
 }
 
@@ -841,21 +1882,252 @@ function pageViewport() {
   return { w: innerWidth, h: innerHeight };
 }
 
-function pageScrollPos() {
+function pageScrollPos(x, y, ref) {
   const d = document.scrollingElement || document.documentElement;
-  return { x: Math.round(scrollX), y: Math.round(scrollY), canScroll: d.scrollHeight > innerHeight + 2 || d.scrollWidth > innerWidth + 2 };
+  const deepElementFromPoint = (px, py) => {
+    let el = document.elementFromPoint(px, py);
+    let g = 0;
+    while (el && el.shadowRoot && g++ < 20) {
+      const inner = el.shadowRoot.elementFromPoint(px, py);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const findScrollable = (start) => {
+    let cur = start;
+    let g = 0;
+    while (cur && g++ < 50) {
+      if (cur.nodeType === 1 && cur !== document.documentElement && cur !== document.body) {
+        const cs = getComputedStyle(cur);
+        const yOk = ['auto', 'scroll', 'overlay'].includes(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 2;
+        const xOk = ['auto', 'scroll', 'overlay'].includes(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 2;
+        if (yOk || xOk) return cur;
+      }
+      cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return null;
+  };
+  let start = null;
+  if (ref) {
+    const S = window.__omni;
+    start = S && S.byId.get(ref) && S.byId.get(ref).deref();
+  }
+  if (!start && typeof x === 'number' && typeof y === 'number') {
+    start = deepElementFromPoint(x, y);
+  }
+  const container = start ? findScrollable(start) : null;
+  const target = container || d;
+  const isDoc = target === d;
+  const cX = Math.round(isDoc ? scrollX : target.scrollLeft);
+  const cY = Math.round(isDoc ? scrollY : target.scrollTop);
+  const cH = target.scrollHeight;
+  const cClientH = isDoc ? innerHeight : target.clientHeight;
+  const cW = target.scrollWidth;
+  const cClientW = isDoc ? innerWidth : target.clientWidth;
+  return {
+    winX: Math.round(scrollX),
+    winY: Math.round(scrollY),
+    winScrollHeight: d.scrollHeight,
+    winAtBottom: Math.round(scrollY + innerHeight) >= d.scrollHeight - 2,
+    containerTag: container ? container.tagName.toLowerCase() : null,
+    cX,
+    cY,
+    cScrollHeight: cH,
+    cClientHeight: cClientH,
+    cAtBottom: Math.round(cY + cClientH) >= cH - 2,
+    canScroll: cH > cClientH + 2 || cW > cClientW + 2 || d.scrollHeight > innerHeight + 2 || d.scrollWidth > innerWidth + 2,
+  };
 }
 
-function pageScrollFallback(dx, dy) {
-  scrollBy(dx, dy);
-  return { scrollY: Math.round(scrollY), scrollHeight: document.documentElement.scrollHeight };
+function pageDismissPopups(prefer = 'close') {
+  const deepQueryAll = (root, selector) => {
+    const res = [];
+    const seen = new Set();
+    const visit = (r) => {
+      if (!r || seen.has(r)) return;
+      seen.add(r);
+      if (r.querySelectorAll) {
+        try {
+          for (const el of r.querySelectorAll(selector)) res.push(el);
+        } catch {}
+        for (const el of r.querySelectorAll('*')) if (el.shadowRoot) visit(el.shadowRoot);
+      }
+    };
+    visit(root);
+    return res;
+  };
+  const deepElementFromPoint = (x, y) => {
+    let el = document.elementFromPoint(x, y);
+    let g = 0;
+    while (el && el.shadowRoot && g++ < 20) {
+      const inner = el.shadowRoot.elementFromPoint(x, y);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const isVis = (el) => {
+    if (!el || !el.isConnected) return false;
+    const cs = getComputedStyle(el);
+    if (cs.display === 'none' || cs.visibility === 'hidden' || Number(cs.opacity) === 0) return false;
+    const r = el.getBoundingClientRect();
+    return r.width > 4 && r.height > 4 && r.bottom > 0 && r.right > 0 && r.top < innerHeight && r.left < innerWidth;
+  };
+  const CLOSE_RE = /^(kapat|close|dismiss|skip|atla|geç|şimdi değil|not now|no thanks|hayır|teşekkürler|istemiyorum|vazgeç|iptal|×|✕|✖|x)$/i;
+  const REJECT_RE = /(reddet|reject|decline|deny|gerekli|necessary only|essential only|kabul etme|only essential|refuse)/i;
+  const ACCEPT_RE = /(kabul et|tümünü kabul|accept all|accept|allow all|izin ver|onayla|tamam|anladım|got it|i agree|agree)/i;
+  const LABEL = (el) => (el.getAttribute('aria-label') || el.title || el.innerText || el.value || '').replace(/\s+/g, ' ').trim();
+
+  const candidates = deepQueryAll(
+    document,
+    'dialog[open], [role="dialog"], [role="alertdialog"], [aria-modal="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="modal" i], [class*="modal" i], [id*="popup" i], [class*="popup" i], [id*="overlay" i], [class*="overlay" i], [id*="onetrust" i], [class*="cmp" i]',
+  );
+  // Non-semantic fixed/sticky high-zIndex overlays or center-blocking elements
+  for (const el of deepQueryAll(document, '*')) {
+    if (el.tagName === 'OMNI-AGENT-OVERLAY') continue;
+    const cs = getComputedStyle(el);
+    if (cs.position !== 'fixed' && cs.position !== 'sticky') continue;
+    const z = Number(cs.zIndex);
+    if (!Number.isFinite(z) || z < 100) continue;
+    const r = el.getBoundingClientRect();
+    if (r.width * r.height >= innerWidth * innerHeight * 0.35) candidates.push(el);
+  }
+  const centerHit = deepElementFromPoint(Math.round(innerWidth / 2), Math.round(innerHeight / 2));
+  if (centerHit) {
+    let cur = centerHit;
+    let g = 0;
+    while (cur && g++ < 30) {
+      if (cur.nodeType === 1 && cur.tagName !== 'HTML' && cur.tagName !== 'BODY' && cur.tagName !== 'OMNI-AGENT-OVERLAY') {
+        const cs = getComputedStyle(cur);
+        if (cs.position === 'fixed' && (Number(cs.zIndex) >= 50 || cs.zIndex === 'auto')) candidates.push(cur);
+      }
+      cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+  }
+
+  const seen = new Set();
+  const containers = candidates.filter((el) => {
+    if (!el || seen.has(el) || el.tagName === 'OMNI-AGENT-OVERLAY' || !isVis(el)) return false;
+    const cs = getComputedStyle(el);
+    const isModal = el.tagName === 'DIALOG' || el.getAttribute('aria-modal') === 'true' || /^(dialog|alertdialog)$/i.test(el.getAttribute('role') || '');
+    if (!(isModal || cs.position === 'fixed' || cs.position === 'sticky')) return false;
+    seen.add(el);
+    return true;
+  });
+
+  const dismissed = [];
+  for (const box of containers) {
+    if (!isVis(box)) continue;
+    const btns = deepQueryAll(box, 'button, [role="button"], a[href], input[type="button"], input[type="submit"]').filter(isVis);
+    const order =
+      prefer === 'accept'
+        ? [ACCEPT_RE, CLOSE_RE, REJECT_RE]
+        : prefer === 'reject'
+          ? [REJECT_RE, CLOSE_RE, ACCEPT_RE]
+          : [CLOSE_RE, REJECT_RE, ACCEPT_RE];
+    let hit = null;
+    for (const re of order) {
+      hit = btns.find((b) => re.test(LABEL(b)));
+      if (hit) break;
+    }
+    if (hit) {
+      const lbl = LABEL(hit).slice(0, 40) || hit.tagName.toLowerCase();
+      hit.click();
+      dismissed.push(lbl);
+    }
+  }
+  return { url: location.href, dismissed, containersFound: containers.length };
 }
 
-// ---------------------------------------------------------------- visible agent cursor + "controlled" glow
-// Runs in the extension's isolated world; drawn in a closed shadow root with pointer-events:none,
-// so it never intercepts the real (trusted) input events or the page's own scripts.
+function pageCheckCenterOcclusion() {
+  let el = document.elementFromPoint(Math.round(innerWidth / 2), Math.round(innerHeight / 2));
+  let g = 0;
+  while (el && el.shadowRoot && g++ < 20) {
+    const inner = el.shadowRoot.elementFromPoint(Math.round(innerWidth / 2), Math.round(innerHeight / 2));
+    if (!inner || inner === el) break;
+    el = inner;
+  }
+  let cur = el;
+  let k = 0;
+  while (cur && k++ < 30) {
+    if (cur.nodeType === 1 && cur.tagName !== 'HTML' && cur.tagName !== 'BODY' && cur.tagName !== 'OMNI-AGENT-OVERLAY') {
+      const cs = getComputedStyle(cur);
+      const isModal = cur.tagName === 'DIALOG' || cur.getAttribute('aria-modal') === 'true' || /^(dialog|alertdialog)$/i.test(cur.getAttribute('role') || '');
+      const isOverlay = (cs.position === 'fixed' || cs.position === 'sticky') && (Number(cs.zIndex) >= 100 || /modal|popup|cookie|consent|overlay/i.test(String(cur.id) + ' ' + String(cur.className)));
+      if (isModal || isOverlay) return true;
+    }
+    cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+  }
+  return false;
+}
 
-function pageOverlay(cmd) {
+function pageScrollFallback(dx, dy, x, y, ref) {
+  const deepElementFromPoint = (px, py) => {
+    let el = document.elementFromPoint(px, py);
+    let g = 0;
+    while (el && el.shadowRoot && g++ < 20) {
+      const inner = el.shadowRoot.elementFromPoint(px, py);
+      if (!inner || inner === el) break;
+      el = inner;
+    }
+    return el;
+  };
+  const findScrollable = (start) => {
+    let cur = start;
+    let g = 0;
+    while (cur && g++ < 50) {
+      if (cur.nodeType === 1 && cur !== document.documentElement && cur !== document.body) {
+        const cs = getComputedStyle(cur);
+        const yOk = dy !== 0 && ['auto', 'scroll', 'overlay'].includes(cs.overflowY) && cur.scrollHeight > cur.clientHeight + 2;
+        const xOk = dx !== 0 && ['auto', 'scroll', 'overlay'].includes(cs.overflowX) && cur.scrollWidth > cur.clientWidth + 2;
+        if (yOk || xOk) return cur;
+      }
+      cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return null;
+  };
+  let start = null;
+  if (ref) {
+    const S = window.__omni;
+    start = S && S.byId.get(ref) && S.byId.get(ref).deref();
+  }
+  if (!start && typeof x === 'number' && typeof y === 'number') {
+    start = deepElementFromPoint(x, y);
+  }
+  const container = start ? findScrollable(start) : null;
+  if (container) {
+    if (typeof container.scrollBy === 'function') container.scrollBy(dx, dy);
+    else {
+      container.scrollTop += dy;
+      container.scrollLeft += dx;
+    }
+  } else {
+    scrollBy(dx, dy);
+  }
+  const d = document.scrollingElement || document.documentElement;
+  const target = container || d;
+  const isDoc = target === d;
+  const cX = Math.round(isDoc ? scrollX : target.scrollLeft);
+  const cY = Math.round(isDoc ? scrollY : target.scrollTop);
+  const cH = target.scrollHeight;
+  const cClientH = isDoc ? innerHeight : target.clientHeight;
+  return {
+    containerTag: container ? container.tagName.toLowerCase() : null,
+    cX,
+    cY,
+    cScrollHeight: cH,
+    cAtBottom: Math.round(cY + cClientH) >= cH - 2,
+    winY: Math.round(scrollY),
+    scrollHeight: d.scrollHeight,
+  };
+}
+
+// ---------------------------------------------------------------- visible agent cursor + persistent Claude-style HUD & glow
+// Runs in the extension's isolated world; drawn in a closed shadow root with pointer-events:none
+// (except the compact Stop button on the floating pill), so it never blocks page interaction.
+
+export function pageOverlay(cmd) {
   let o = window.__omniOverlay;
   if (!o || !o.host.isConnected) {
     const host = document.createElement('omni-agent-overlay');
@@ -863,31 +2135,272 @@ function pageOverlay(cmd) {
     const root = host.attachShadow({ mode: 'closed' });
     root.innerHTML = `<style>
       :host{all:initial}
-      .glow{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .35s;
-        box-shadow:inset 0 0 0 2px rgba(217,119,87,.95),inset 0 0 28px rgba(217,119,87,.45)}
-      .glow.on{opacity:1}
-      .cur{position:fixed;left:0;top:0;width:26px;height:26px;pointer-events:none;opacity:0;
-        transition:transform .42s cubic-bezier(.22,.9,.3,1),opacity .25s;will-change:transform;filter:drop-shadow(0 2px 4px rgba(0,0,0,.35))}
+      .glow{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .3s,box-shadow .3s;
+        box-shadow:inset 0 0 0 3px rgba(217,119,87,.95),inset 0 0 38px rgba(217,119,87,.45)}
+      .glow.on{opacity:1;animation:omni-pulse 2.4s ease-in-out infinite}
+      .glow.approval,.glow.handoff{box-shadow:inset 0 0 0 3px rgba(234,179,8,.95),inset 0 0 38px rgba(234,179,8,.45)}
+      .glow.paused{box-shadow:inset 0 0 0 3px rgba(59,130,246,.9),inset 0 0 34px rgba(59,130,246,.36);animation:none}
+      .glow.done{box-shadow:inset 0 0 0 3px rgba(34,197,94,.9),inset 0 0 30px rgba(34,197,94,.34);animation:none}
+      @keyframes omni-pulse{0%,100%{opacity:1}50%{opacity:.76}}
+      .hl{position:fixed;pointer-events:none;opacity:0;border-radius:6px;border:2px solid #d97757;
+        background:rgba(217,119,87,.14);box-shadow:0 0 0 3px rgba(217,119,87,.2);transition:opacity .22s}
+      .hl.on{opacity:1}
+      /* Claude-style top-center docked notch */
+      .hud{position:fixed;left:50%;top:0;transform:translateX(-50%) translateY(-100%);opacity:0;pointer-events:none;
+        max-width:calc(100vw - 24px);flex-wrap:wrap;justify-content:center;
+        display:flex;align-items:center;gap:8px;padding:7px 10px 8px 14px;border-radius:0 0 14px 14px;
+        background:linear-gradient(180deg,#d06d4a 0%,#bc5c3b 100%);color:#fff;
+        box-shadow:0 6px 24px rgba(0,0,0,.28),inset 0 -1px 0 rgba(255,255,255,.16);
+        font:600 13px/1.2 system-ui,-apple-system,sans-serif;transition:opacity .25s,transform .25s,background .25s}
+      .hud.on{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+      .hud.approval,.hud.handoff{background:linear-gradient(180deg,#d99b08 0%,#b88005 100%)}
+      .hud.paused{background:linear-gradient(180deg,#3b82f6 0%,#2563eb 100%)}
+      .hud.done{background:linear-gradient(180deg,#22c55e 0%,#16a34a 100%)}
+      .spark{width:16px;height:16px;flex:none;animation:omni-spin 5s linear infinite}
+      .hud.paused .spark,.hud.done .spark,.hud.handoff .spark{animation:none}
+      @keyframes omni-spin{from{transform:rotate(0deg)}to{transform:rotate(360deg)}}
+      .title{max-width:220px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;letter-spacing:-.01em}
+      .fb-wrap{display:inline-flex;align-items:center;gap:4px;background:rgba(20,20,23,.26);padding:2px 3px 2px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.18)}
+      .fb-in{width:136px;min-width:80px;max-width:200px;border:0;outline:none;background:transparent;color:#fff;font:500 12px/1.2 system-ui,-apple-system,sans-serif}
+      .fb-in::placeholder{color:rgba(255,255,255,.72)}
+      .fb-notice{font:600 11px/1 system-ui,sans-serif;color:#fff;background:rgba(20,20,23,.55);padding:3px 7px;border-radius:6px;display:none;white-space:nowrap}
+      .fb-notice.on{display:inline-block}
+      .hbtn{display:inline-flex;align-items:center;gap:5px;border:0;background:rgba(20,20,23,.86);color:#fff;
+        font:600 12px/1 system-ui,sans-serif;padding:6px 10px;border-radius:8px;cursor:pointer;transition:background .15s,transform .1s;white-space:nowrap}
+      .hbtn:active{transform:scale(.95)}
+      .hbtn.fb-send{padding:5px 8px;background:rgba(20,20,23,.56)}
+      .hbtn.fb-send:hover{background:rgba(20,20,23,.84)}
+      .hbtn.pause{background:rgba(20,20,23,.42)}
+      .hbtn.pause:hover{background:rgba(20,20,23,.72)}
+      .hbtn.handoff-done{display:none;background:#16a34a;color:#fff}
+      .hbtn.handoff-done:hover{background:#15803d}
+      .hud.handoff .hbtn.handoff-done{display:inline-flex}
+      .hbtn.stop:hover{background:rgba(15,15,18,.98)}
+      .sq{width:8px;height:8px;border-radius:2px;background:#fff;display:inline-block}
+      .hud.done .hbtn,.hud.done .fb-wrap,.hud.done .fb-notice{display:none}
+      @media (max-width:640px){.fb-in{width:96px}.title{max-width:140px}}
+      /* Claude-style bottom-left live action pill */
+      .act{position:fixed;left:16px;bottom:14px;pointer-events:none;opacity:0;transform:translateY(8px);
+        max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+        background:rgba(204,104,70,.95);color:#fff;padding:5px 11px;border-radius:8px;
+        box-shadow:0 4px 16px rgba(0,0,0,.22);font:600 12px/1.2 system-ui,-apple-system,sans-serif;
+        transition:opacity .2s,transform .2s}
+      .act.on{opacity:1;transform:translateY(0)}
+      .cur{position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;opacity:0;
+        transition:transform .38s cubic-bezier(.22,.9,.3,1),opacity .25s;will-change:transform;filter:drop-shadow(0 3px 6px rgba(0,0,0,.38))}
       .cur.on{opacity:1}
-      .tag{position:absolute;left:20px;top:20px;font:600 11px/1 system-ui,sans-serif;color:#fff;background:#d97757;
-        padding:3px 6px;border-radius:6px;white-space:nowrap}
-      .rip{position:fixed;width:34px;height:34px;margin:-17px 0 0 -17px;border-radius:50%;pointer-events:none;
-        border:2px solid #d97757;background:rgba(217,119,87,.25);animation:rip .55s ease-out forwards}
-      @keyframes rip{from{transform:scale(.3);opacity:1}to{transform:scale(1.6);opacity:0}}
-    </style><div class="glow"></div><div class="cur"><svg viewBox="0 0 24 24" width="26" height="26">
-      <path d="M3 2l7.5 19 2.6-7.4L20.5 11z" fill="#d97757" stroke="#fff" stroke-width="1.6" stroke-linejoin="round"/></svg><span class="tag">Omni</span></div>`;
+      .cur svg{transition:transform .12s ease}
+      .cur.press svg{transform:scale(.82)}
+      .tag{position:absolute;left:22px;top:20px;font:600 11px/1 system-ui,sans-serif;color:#fff;background:#d97757;
+        padding:3px 7px;border-radius:6px;white-space:nowrap;box-shadow:0 2px 6px rgba(0,0,0,.25)}
+      .rip{position:fixed;width:38px;height:38px;margin:-19px 0 0 -19px;border-radius:50%;pointer-events:none;
+        border:2px solid #d97757;background:rgba(217,119,87,.28);animation:rip .55s ease-out forwards}
+      @keyframes rip{from{transform:scale(.3);opacity:1}to{transform:scale(1.7);opacity:0}}
+    </style><div class="glow"></div><div class="hl"></div>
+    <div class="hud">
+      <svg class="spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
+        <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1"/>
+      </svg>
+      <span class="title">Omni</span>
+      <span class="fb-wrap">
+        <input class="fb-in" type="text" placeholder="Guide agent…" aria-label="Send feedback to agent" />
+        <button class="hbtn fb-send" type="button">Send</button>
+      </span>
+      <span class="fb-notice"></span>
+      <button class="hbtn handoff-done" type="button">Done / Resume</button>
+      <button class="hbtn pause" type="button">Pause</button>
+      <button class="hbtn stop" type="button"><span class="sq"></span><span class="stop-txt">Stop</span></button>
+    </div>
+    <div class="act"></div>
+    <div class="cur"><svg viewBox="0 0 24 24" width="28" height="28">
+      <path d="M3 2l7.5 19 2.6-7.4L20.5 11z" fill="#d97757" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/></svg><span class="tag">Omni</span></div>`;
     document.documentElement.appendChild(host);
-    o = window.__omniOverlay = { host, root, glow: root.querySelector('.glow'), cur: root.querySelector('.cur'), timer: 0, x: innerWidth / 2, y: innerHeight / 2 };
+    const hud = root.querySelector('.hud');
+    const pauseBtn = root.querySelector('.pause');
+    const stopBtn = root.querySelector('.stop');
+    const fbIn = root.querySelector('.fb-in');
+    const fbSend = root.querySelector('.fb-send');
+    const fbNotice = root.querySelector('.fb-notice');
+    const handoffBtn = root.querySelector('.handoff-done');
+    o = window.__omniOverlay = {
+      host,
+      root,
+      glow: root.querySelector('.glow'),
+      hl: root.querySelector('.hl'),
+      hud,
+      title: root.querySelector('.title'),
+      act: root.querySelector('.act'),
+      fbIn,
+      fbSend,
+      fbNotice,
+      handoffBtn,
+      pauseBtn,
+      stopBtn,
+      stopTxt: root.querySelector('.stop-txt'),
+      timer: 0,
+      curTimer: 0,
+      hlTimer: 0,
+      fbTimer: 0,
+      cur: root.querySelector('.cur'),
+      active: false,
+      run: '',
+      origTitle: null,
+      x: innerWidth / 2,
+      y: innerHeight / 2,
+    };
     o.cur.style.transform = `translate(${o.x}px,${o.y}px)`;
+    const showNotice = (txt) => {
+      if (!txt) return;
+      o.fbNotice.textContent = txt;
+      o.fbNotice.classList.add('on');
+      clearTimeout(o.fbTimer);
+      o.fbTimer = setTimeout(() => o.fbNotice.classList.remove('on'), 2200);
+    };
+    o.showNotice = showNotice;
+    const submitFeedback = () => {
+      const txt = fbIn.value.trim();
+      if (!txt) return;
+      fbIn.value = '';
+      try {
+        chrome.runtime.sendMessage({ type: 'feedback-from-page', run: o.run, text: txt, ts: Date.now() }, (resp) => {
+          void chrome.runtime?.lastError;
+          showNotice(resp?.ok ? 'Sent ✓' : 'Queued');
+        });
+      } catch {
+        showNotice('Sent ✓');
+      }
+    };
+    for (const evName of ['keydown', 'keyup', 'keypress', 'input']) {
+      fbIn.addEventListener(evName, (e) => {
+        e.stopPropagation();
+        if (evName === 'keydown' && e.key === 'Enter' && !e.shiftKey) {
+          e.preventDefault();
+          submitFeedback();
+        }
+      });
+    }
+    fbSend.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      submitFeedback();
+    });
+    handoffBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        chrome.runtime.sendMessage({ type: 'handoff-done-from-page', run: o.run, ts: Date.now() }, () => {
+          void chrome.runtime?.lastError;
+        });
+      } catch {}
+    });
+    pauseBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        Promise.resolve(chrome.runtime.sendMessage({ type: 'toggle-pause-from-page', run: o.run })).catch(() => {});
+      } catch {}
+    });
+    stopBtn.addEventListener('click', (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      try {
+        Promise.resolve(chrome.runtime.sendMessage({ type: 'stop-from-page', run: o.run })).catch(() => {});
+      } catch {}
+    });
   }
+  const setTabMark = (mark) => {
+    try {
+      const strip = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+      if (mark) {
+        if (o.origTitle === null) o.origTitle = strip(document.title);
+        const clean = strip(document.title);
+        if (!document.title.startsWith(mark + ' ')) document.title = mark + ' ' + clean;
+      } else if (o.origTitle !== null) {
+        document.title = strip(document.title);
+        o.origTitle = null;
+      }
+    } catch {}
+  };
   if (cmd.op === 'hide') {
     o.host.style.visibility = 'hidden';
     return true;
   }
   o.host.style.visibility = 'visible';
-  if (cmd.op === 'show') return true;
+  if (cmd.run) o.run = cmd.run;
+  if (cmd.stopLabel) o.stopTxt.textContent = cmd.stopLabel;
+  if (cmd.pauseLabel) o.pauseBtn.textContent = cmd.pauseLabel;
+  if (cmd.feedbackPlaceholder) o.fbIn.placeholder = cmd.feedbackPlaceholder;
+  if (cmd.feedbackSendLabel) o.fbSend.textContent = cmd.feedbackSendLabel;
+  if (cmd.resumeLabel) o.handoffBtn.textContent = cmd.resumeLabel;
+  if (cmd.feedbackNotice?.text && o.showNotice) o.showNotice(cmd.feedbackNotice.text);
+  const hasObstacles = Array.isArray(cmd.obstacles) && cmd.obstacles.length > 0;
+  if (cmd.handoffLabel && (cmd.state === 'handoff' || hasObstacles)) {
+    o.title.textContent = cmd.handoffLabel;
+    o.root.querySelector('.tag').textContent = cmd.handoffLabel.slice(0, 22);
+  } else if (cmd.label) {
+    o.title.textContent = cmd.label;
+    o.root.querySelector('.tag').textContent = cmd.label.slice(0, 22);
+  }
+  if (cmd.action !== undefined) {
+    o.act.textContent = cmd.action || '';
+    o.act.classList.toggle('on', !!cmd.action);
+  }
+  if (cmd.op === 'show' || cmd.op === 'sync') {
+    if (cmd.state || hasObstacles) {
+      const st = cmd.state || (hasObstacles ? 'handoff' : 'running');
+      const cls = st === 'approval' ? ' approval' : st === 'handoff' ? ' handoff' : st === 'paused' ? ' paused' : st === 'done' ? ' done' : '';
+      o.glow.className = 'glow on' + cls;
+      o.hud.className = 'hud on' + cls;
+      setTabMark(st === 'approval' || st === 'handoff' ? '🟡' : st === 'paused' ? '⏸' : '🟠');
+    }
+    return true;
+  }
+
+  if (cmd.op === 'start' || cmd.op === 'state') {
+    clearTimeout(o.timer);
+    o.active = true;
+    const st = cmd.state || (hasObstacles ? 'handoff' : 'running');
+    const cls = st === 'approval' ? ' approval' : st === 'handoff' ? ' handoff' : st === 'paused' ? ' paused' : st === 'done' ? ' done' : '';
+    o.glow.className = 'glow on' + cls;
+    o.hud.className = 'hud on' + cls;
+    setTabMark(st === 'approval' || st === 'handoff' ? '🟡' : st === 'paused' ? '⏸' : '🟠');
+    return true;
+  }
+  if (cmd.op === 'stop') {
+    o.active = false;
+    clearTimeout(o.timer);
+    clearTimeout(o.curTimer);
+    clearTimeout(o.hlTimer);
+    o.cur.classList.remove('on');
+    o.hl.classList.remove('on');
+    o.act.classList.remove('on');
+    o.act.textContent = '';
+    setTabMark(null);
+    if (cmd.silent) {
+      o.glow.className = 'glow';
+      o.hud.className = 'hud';
+      return true;
+    }
+    o.glow.className = 'glow on done';
+    o.hud.className = 'hud on done';
+    o.timer = setTimeout(() => {
+      if (o.active) return;
+      o.glow.className = 'glow';
+      o.hud.className = 'hud';
+    }, 1800);
+    return true;
+  }
+
   o.glow.classList.add('on');
-  if (cmd.label) o.root.querySelector('.tag').textContent = cmd.label;
+  if (cmd.rect && cmd.rect.width > 0 && cmd.rect.height > 0) {
+    o.hl.style.left = Math.max(0, cmd.rect.left - 3) + 'px';
+    o.hl.style.top = Math.max(0, cmd.rect.top - 3) + 'px';
+    o.hl.style.width = cmd.rect.width + 6 + 'px';
+    o.hl.style.height = cmd.rect.height + 6 + 'px';
+    o.hl.classList.add('on');
+    clearTimeout(o.hlTimer);
+    o.hlTimer = setTimeout(() => o.hl.classList.remove('on'), 900);
+  }
   if (cmd.op === 'move' || cmd.op === 'click') {
     o.cur.classList.add('on');
     o.cur.style.transform = `translate(${cmd.x}px,${cmd.y}px)`;
@@ -895,20 +2408,24 @@ function pageOverlay(cmd) {
     o.y = cmd.y;
     if (cmd.op === 'click') {
       setTimeout(() => {
+        o.cur.classList.add('press');
+        setTimeout(() => o.cur.classList.remove('press'), 160);
         const r = document.createElement('div');
         r.className = 'rip';
         r.style.left = cmd.x + 'px';
         r.style.top = cmd.y + 'px';
         o.root.appendChild(r);
         setTimeout(() => r.remove(), 600);
-      }, 380);
+      }, 340);
     }
   }
-  clearTimeout(o.timer);
-  o.timer = setTimeout(() => {
-    o.glow.classList.remove('on');
-    o.cur.classList.remove('on');
-  }, 6000);
+  clearTimeout(o.curTimer);
+  if (!o.active) {
+    o.curTimer = setTimeout(() => {
+      o.cur.classList.remove('on');
+      o.glow.classList.remove('on');
+    }, 5000);
+  }
   return true;
 }
 
@@ -921,12 +2438,49 @@ async function cursorEnabled() {
   return cursorPref.on;
 }
 
-// Animate the visible cursor to (x, y) before a real input event lands there.
-async function showCursor(tabId, op, x, y) {
+async function syncOverlay(key, r, op = 'start', targetTabId = r?.tabId, silent = false) {
+  if (!Number.isInteger(targetTabId) || !(await cursorEnabled())) return;
+  try {
+    const tab = await chrome.tabs.get(targetTabId);
+    if (!tab?.url || RESTRICTED.test(tab.url)) return;
+    const st = r?.state || 'running';
+    const obs = Array.isArray(r?.obstacles) ? r.obstacles : [];
+    const agent = r?.agentName || 'Omni';
+    const base = r?.taskName ? `${agent} · ${r.taskName}` : agent;
+    let label = base;
+    if (op === 'stop' || st === 'done') label = `${base} · ${t('hud.done')}`;
+    else if (st === 'approval') label = `${base} · ${t('hud.approval')}`;
+    else if (st === 'handoff') label = `${base} · ${tr('hud.handoff', 'waiting for you')}`;
+    else if (st === 'paused') label = `${base} · ${t('hud.paused')}`;
+    else label = r?.taskName ? `${agent} · ${r.taskName}` : t('hud.workingBy', { agent });
+    const stepText = r?.step > 0 && st === 'running' && op !== 'stop' ? t('hud.step', { n: r.step }) : undefined;
+    const obsKinds = obs.map((x) => x.kind).join(', ');
+    await inPage(targetTabId, pageOverlay, [
+      {
+        op,
+        run: key,
+        state: st,
+        label,
+        obstacles: obs,
+        handoffLabel: obsKinds ? `${tr('hud.waitingForYou', 'Waiting for you')} · ${obsKinds}` : undefined,
+        resumeLabel: tr('hud.doneResume', 'Done / Resume'),
+        feedbackPlaceholder: tr('hud.feedbackPh', 'Guide agent…'),
+        feedbackSendLabel: tr('btn.send', 'Send'),
+        action: stepText,
+        stopLabel: t('hud.stop'),
+        pauseLabel: st === 'paused' ? t('hud.resume') : t('hud.pause'),
+        silent,
+      },
+    ]);
+  } catch {}
+}
+
+// Animate the visible cursor to (x, y) with optional element highlight & live HUD action text.
+async function showCursor(tabId, op, x, y, extra = {}) {
   if (!(await cursorEnabled())) return;
   try {
-    await inPage(tabId, pageOverlay, [{ op, x, y }]);
-    if (op === 'move' || op === 'click') await sleep(430);
+    await inPage(tabId, pageOverlay, [{ op, x, y, rect: extra.rect, action: extra.action }]);
+    if (op === 'move' || op === 'click') await sleep(390);
   } catch {}
 }
 
@@ -939,14 +2493,112 @@ function toCss(tabId, coord) {
   return { x: Math.round(coord[0] * k), y: Math.round(coord[1] * k) };
 }
 
+function normFrameUrl(u) {
+  return String(u || '').split('#')[0].replace(/\/+$/, '');
+}
+
+async function resolveFrameOffsetCdp(tabId, frameUrl, frameSize) {
+  await attach(tabId);
+  await cdp(tabId, 'DOM.enable').catch(() => {});
+  const { frameTree } = await cdp(tabId, 'Page.getFrameTree');
+  const flat = [];
+  const walkTree = (node, ancestors) => {
+    if (!node?.frame) return;
+    if (ancestors.length > 0) flat.push({ frame: node.frame, ancestors });
+    for (const ch of node.childFrames || []) walkTree(ch, [...ancestors, ch.frame]);
+  };
+  for (const ch of frameTree?.childFrames || []) walkTree(ch, [ch.frame]);
+  if (!flat.length) return { x: 0, y: 0 };
+
+  const targetFull = String(frameUrl || '');
+  const targetNorm = normFrameUrl(targetFull);
+  let candidates = flat.filter((f) => f.frame.url === targetFull);
+  if (!candidates.length && targetNorm) candidates = flat.filter((f) => normFrameUrl(f.frame.url) === targetNorm);
+  if (!candidates.length) candidates = flat;
+
+  let chosen = candidates[0];
+  if (candidates.length > 1 && frameSize) {
+    for (const cand of candidates) {
+      try {
+        const owner = await cdp(tabId, 'DOM.getFrameOwner', { frameId: cand.frame.id });
+        const refParam = owner.backendNodeId ? { backendNodeId: owner.backendNodeId } : { nodeId: owner.nodeId };
+        const { quads } = await cdp(tabId, 'DOM.getContentQuads', refParam).catch(() => ({ quads: [] }));
+        const q = quads && quads[0];
+        if (q && q.length >= 8) {
+          const qw = Math.round(Math.abs(q[2] - q[0]));
+          const qh = Math.round(Math.abs(q[5] - q[1]));
+          if (Math.abs(qw - frameSize.w) <= 4 && Math.abs(qh - frameSize.h) <= 4) {
+            chosen = cand;
+            break;
+          }
+        }
+      } catch {}
+    }
+  }
+
+  // Scroll ancestor iframes top-down into view, then compute content box origin of the target iframe.
+  let lastOwnerParam = null;
+  for (const anc of chosen.ancestors) {
+    try {
+      const owner = await cdp(tabId, 'DOM.getFrameOwner', { frameId: anc.id });
+      const refParam = owner.backendNodeId ? { backendNodeId: owner.backendNodeId } : { nodeId: owner.nodeId };
+      lastOwnerParam = refParam;
+      await cdp(tabId, 'DOM.scrollIntoViewIfNeeded', refParam).catch(() => {});
+    } catch {}
+  }
+  if (!lastOwnerParam) return { x: 0, y: 0 };
+  try {
+    const { quads } = await cdp(tabId, 'DOM.getContentQuads', lastOwnerParam);
+    if (quads && quads[0] && quads[0].length >= 2) {
+      return { x: Math.round(quads[0][0]), y: Math.round(quads[0][1]) };
+    }
+  } catch {}
+  try {
+    const { model } = await cdp(tabId, 'DOM.getBoxModel', lastOwnerParam);
+    if (model?.content && model.content.length >= 2) {
+      return { x: Math.round(model.content[0]), y: Math.round(model.content[1]) };
+    }
+  } catch {}
+  return { x: 0, y: 0 };
+}
+
 async function targetPoint(tab, input) {
   if (input.ref) {
-    const r = await inPage(tab.id, pageResolveRef, [input.ref, true]);
-    if (r.error) throw new Error(r.error);
+    const entry = resolveRefEntry(tab.id, input.ref);
+    let r;
+    try {
+      r = await inPage(tab.id, pageResolveRef, [entry.localRef, true], 'ISOLATED', entry.frameId);
+    } catch (e) {
+      if (/frame|not found|removed/i.test(String(e?.message || e))) {
+        throw new Error(`Ref ${input.ref} not found or stale. Call read_page or find again.`);
+      }
+      throw e;
+    }
+    if (!r) throw new Error(`Ref ${input.ref} not found or stale. Call read_page or find again.`);
+    if (r.error) throw new Error(r.error.replace(entry.localRef, input.ref));
+    let ox = 0;
+    let oy = 0;
+    if (entry.frameId !== 0) {
+      const off = r.sameOriginOffset || (await resolveFrameOffsetCdp(tab.id, entry.frameUrl, r.frameSize).catch(() => ({ x: 0, y: 0 })));
+      ox = off.x || 0;
+      oy = off.y || 0;
+    }
     await sleep(60);
-    return r;
+    return {
+      ...r,
+      frameX: r.x,
+      frameY: r.y,
+      x: r.x + ox,
+      y: r.y + oy,
+      rect: { ...r.rect, left: r.rect.left + ox, top: r.rect.top + oy },
+      frameId: entry.frameId,
+      localRef: entry.localRef,
+    };
   }
-  if (input.coordinate) return toCss(tab.id, input.coordinate);
+  if (input.coordinate) {
+    const p = toCss(tab.id, input.coordinate);
+    return { ...p, frameX: p.x, frameY: p.y, frameId: 0, localRef: null };
+  }
   throw new Error('Provide "ref" or "coordinate".');
 }
 
@@ -954,20 +2606,63 @@ async function targetPoint(tab, input) {
 
 let lastCapture = 0;
 async function captureTab(tab) {
+  if (tab.status === 'loading') {
+    await waitForLoad(tab.id, 5000);
+    tab = await chrome.tabs.get(tab.id).catch(() => tab);
+  }
+  assertNoDialog(tab.id);
   const { bg } = await workspacePrefs();
   let dataUrl;
   if (!tab.active && bg) {
     // Background tab: capture through the debugger, without switching the user's tab.
     await attach(tab.id);
-    const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
+    await cdp(tab.id, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
+    await cdp(tab.id, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
+    assertNoDialog(tab.id);
+    const hid = await Promise.race([
+      inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false),
+      sleep(800).then(() => false),
+    ]);
     try {
-      const r = await Promise.race([
-        cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 72 }),
-        sleep(12000).then(() => {
-          throw new Error('Screenshot of the background tab timed out (is the window minimized?). Use read_page / get_page_text instead.');
-        }),
+      // Flush layout and wake compositor frame (bounded by 80ms timeout if rAF is throttled).
+      await Promise.race([
+        inPage(tab.id, () => new Promise((r) => {
+          void document.documentElement?.offsetHeight;
+          requestAnimationFrame(() => requestAnimationFrame(r));
+          setTimeout(r, 80);
+        })).catch(() => {}),
+        sleep(300),
       ]);
-      dataUrl = 'data:image/jpeg;base64,' + r.data;
+      const tryShot = async (fromSurface, timeoutMs) => {
+        const res = await Promise.race([
+          cdp(tab.id, 'Page.captureScreenshot', { format: 'jpeg', quality: 72, fromSurface }),
+          sleep(timeoutMs).then(() => null),
+        ]);
+        return res?.data && res.data.length > 0 ? res.data : null;
+      };
+      let b64 = await tryShot(true, 3500).catch(() => null);
+      if (!b64) {
+        b64 = await tryShot(false, 3000).catch(() => null);
+      }
+      if (b64) {
+        dataUrl = 'data:image/jpeg;base64,' + b64;
+      } else {
+        // Last-resort headless/evicted-surface fallback: briefly activate, capture, and restore previous active tab.
+        assertNoDialog(tab.id);
+        const [prevActive] = await chrome.tabs.query({ active: true, windowId: tab.windowId }).catch(() => []);
+        await chrome.tabs.update(tab.id, { active: true });
+        try {
+          await sleep(180);
+          const wait = 550 - (Date.now() - lastCapture);
+          if (wait > 0) await sleep(wait);
+          lastCapture = Date.now();
+          dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 72 });
+        } finally {
+          if (prevActive && prevActive.id !== tab.id) {
+            await chrome.tabs.update(prevActive.id, { active: true }).catch(() => {});
+          }
+        }
+      }
     } finally {
       if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
     }
@@ -980,7 +2675,10 @@ async function captureTab(tab) {
     if (wait > 0) await sleep(wait);
     lastCapture = Date.now();
     // Keep the agent cursor/glow out of what the model sees.
-    const hid = await inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false);
+    const hid = await Promise.race([
+      inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false),
+      sleep(800).then(() => false),
+    ]);
     try {
       dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 72 });
     } finally {
@@ -989,8 +2687,8 @@ async function captureTab(tab) {
   }
   let css = null;
   try {
-    const v = await inPage(tab.id, pageViewport);
-    css = { w: v.w, h: v.h };
+    const v = await Promise.race([inPage(tab.id, pageViewport), sleep(800).then(() => null)]);
+    if (v) css = { w: v.w, h: v.h };
   } catch {}
   const blob = await (await fetch(dataUrl)).blob();
   const bmp = await createImageBitmap(blob);
@@ -1010,29 +2708,197 @@ async function captureTab(tab) {
   return { data: btoa(bin), w, h };
 }
 
+// ---------------------------------------------------------------- SPA settle & obstacles
+
+async function waitForDomSettle(tabId, { quietMs = 150, maxMs = 1500 } = {}) {
+  if (sessions.get(tabId)?.dialog) return { skipped: true };
+  try {
+    return await raceWithDialog(
+      tabId,
+      inPage(
+        tabId,
+        (qMs, mMs) =>
+          new Promise((resolve) => {
+            const target = document.body || document.documentElement;
+            if (!target) return resolve({ settled: true, mutations: 0 });
+            let count = 0;
+            let idleTimer = null;
+            let maxTimer = null;
+            let done = false;
+            const finish = () => {
+              if (done) return;
+              done = true;
+              obs.disconnect();
+              clearTimeout(idleTimer);
+              clearTimeout(maxTimer);
+              resolve({ settled: true, mutations: count });
+            };
+            const obs = new MutationObserver((list) => {
+              for (const m of list) {
+                if (m.target?.tagName === 'OMNI-AGENT-OVERLAY') continue;
+                count++;
+              }
+              if (count > 0) {
+                clearTimeout(idleTimer);
+                idleTimer = setTimeout(finish, qMs);
+              }
+            });
+            obs.observe(target, { childList: true, subtree: true });
+            idleTimer = setTimeout(() => {
+              if (count === 0) finish();
+            }, 40);
+            maxTimer = setTimeout(finish, mMs);
+          }),
+        [quietMs, maxMs],
+      ),
+      { timeoutMs: maxMs + 300, throwOnDialog: false },
+    );
+  } catch {
+    return { settled: false };
+  }
+}
+
+async function detectObstacles(tabId, ctx) {
+  if (sessions.get(tabId)?.dialog) return [];
+  try {
+    const frames = await inPage(tabId, pageDetectObstacles, [], 'ISOLATED', 'all');
+    const seen = new Set();
+    const obstacles = [];
+    for (const f of frames || []) {
+      for (const ob of f.result?.obstacles || []) {
+        if (seen.has(ob.kind)) continue;
+        seen.add(ob.kind);
+        obstacles.push(ob);
+      }
+    }
+    await updateRunObstacles(ctx, obstacles);
+    return obstacles;
+  } catch {
+    return [];
+  }
+}
+
+function formatHandoffBanner(obstacles) {
+  if (!obstacles || !obstacles.length) return '';
+  const kinds = obstacles.map((o) => o.kind).join('|');
+  const details = obstacles.map((o) => o.detail).join('; ');
+  return `⚠️ HUMAN HANDOFF DETECTED (${kinds}): ${details}. Ask the user to complete it in the tab; do NOT attempt to solve CAPTCHAs or enter credentials/OTPs.`;
+}
+
+async function checkRouteNote(tabId, beforeUrl) {
+  if (sessions.get(tabId)?.dialog) return '';
+  const t2 = await chrome.tabs.get(tabId).catch(() => null);
+  const afterUrl = t2?.url || '';
+  if (afterUrl && beforeUrl && afterUrl !== beforeUrl) {
+    tabRefs.delete(tabId);
+    return ` Route changed: ${beforeUrl} -> ${afterUrl} (call read_page for updated refs).`;
+  }
+  return '';
+}
+
+function rewriteFrameRefs(tabId, frameId, frameUrl, treeText, refsList) {
+  if (!treeText) return '';
+  const metaMap = new Map();
+  for (const m of refsList || []) metaMap.set(m.localRef, m);
+  return treeText.replace(/\[ref=__OMNI_REF_(e\d+)__\]/g, (_, localRef) => {
+    const m = metaMap.get(localRef) || {};
+    const uRef = allocUnifiedRef(tabId, frameId, localRef, { frameUrl, tag: m.tag, role: m.role, name: m.name });
+    return `[ref=${uRef}]`;
+  });
+}
+
 // ---------------------------------------------------------------- tool impls
 
 const impl = {
   async read_page(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    const r = await inPage(tab.id, pageReadTree, [{ mode: input.filter === 'interactive' ? 'interactive' : 'all', maxChars: input.max_chars || 30000 }]);
+    const mode = input.filter === 'interactive' ? 'interactive' : 'all';
+    const maxChars = input.max_chars || 30000;
+    const frames = await inPage(tab.id, pageReadTree, [{ mode, maxChars }], 'ISOLATED', 'all');
+    const mainFrame = frames.find((f) => f.frameId === 0) || frames[0];
+    if (!mainFrame) throw new Error('Could not read page frames.');
+    const r = mainFrame.result;
+    let mainTree = rewriteFrameRefs(tab.id, mainFrame.frameId, r.url, r.tree, r.refs);
+    const subframes = frames.filter((f) => f.frameId !== mainFrame.frameId && f.result?.tree);
+    const remainingBudget = () => Math.max(0, maxChars - mainTree.length);
+
+    if (subframes.length) {
+      const used = new Set();
+      const lines = mainTree.split('\n');
+      const outLines = [];
+      for (const line of lines) {
+        outLines.push(line);
+        const m = line.match(/^(\s*)- iframe\b.*\bsrc=(\S+)/);
+        if (m) {
+          const indent = m[1] + '  ';
+          const srcNorm = normFrameUrl(m[2]);
+          const hit = subframes.find((sf) => !used.has(sf.frameId) && (normFrameUrl(sf.result.url) === srcNorm || srcNorm === 'about:srcdoc'));
+          if (hit) {
+            used.add(hit.frameId);
+            const subTree = rewriteFrameRefs(tab.id, hit.frameId, hit.result.url, hit.result.tree, hit.result.refs);
+            for (const sl of subTree.split('\n')) {
+              if (sl) outLines.push(indent + sl);
+            }
+          }
+        }
+      }
+      mainTree = outLines.join('\n');
+      const extraSections = [];
+      for (const sf of subframes) {
+        if (used.has(sf.frameId)) continue;
+        if (remainingBudget() < 120) break;
+        const subTree = rewriteFrameRefs(tab.id, sf.frameId, sf.result.url, sf.result.tree, sf.result.refs);
+        if (subTree.trim()) {
+          extraSections.push(`\n--- IFRAME ${sf.result.url || '#' + sf.frameId} ---\n${subTree}`);
+        }
+      }
+      if (extraSections.length) mainTree += extraSections.join('\n');
+      if (mainTree.length > maxChars) mainTree = mainTree.slice(0, maxChars);
+    }
+
+    const obstacles = await detectObstacles(tab.id, ctx);
+    const banner = formatHandoffBanner(obstacles);
     const head = `Tab ${tab.id} · ${r.title}\n${r.url}\nViewport ${r.viewport.width}x${r.viewport.height}, scrollY ${r.viewport.scrollY}/${r.viewport.scrollHeight}`;
-    return text(`${head}\n\n${r.tree || '(no elements found)'}${r.truncated ? '\n\n[truncated — use find or filter "interactive"]' : ''}`);
+    const body = `${banner ? banner + '\n\n' : ''}${mainTree || '(no elements found)'}${r.truncated || mainTree.length >= maxChars ? '\n\n[truncated — use find or filter "interactive"]' : ''}`;
+    return text(`${head}\n\n${body}`);
   },
 
   async find(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    const r = await inPage(tab.id, pageReadTree, [{ mode: 'find', query: input.query, maxChars: 20000 }]);
-    return text(r.tree ? `${r.found} match(es) for "${input.query}":\n${r.tree}` : `No elements match "${input.query}". Try read_page or a screenshot.`);
+    const frames = await inPage(tab.id, pageReadTree, [{ mode: 'find', query: input.query, maxChars: 20000 }], 'ISOLATED', 'all');
+    const matches = [];
+    for (const f of frames) {
+      if (!f.result?.tree) continue;
+      const rewritten = rewriteFrameRefs(tab.id, f.frameId, f.result.url, f.result.tree, f.result.refs);
+      for (const line of rewritten.split('\n')) {
+        if (!line.trim()) continue;
+        matches.push(f.frameId === 0 ? line : `${line}  (iframe ${normFrameUrl(f.result.url).slice(0, 60)})`);
+        if (matches.length >= 25) break;
+      }
+      if (matches.length >= 25) break;
+    }
+    return text(matches.length ? `${matches.length} match(es) for "${input.query}":\n${matches.join('\n')}` : `No elements match "${input.query}". Try read_page or a screenshot.`);
   },
 
   async get_page_text(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    const r = await inPage(tab.id, pageText, [input.max_chars || 40000]);
-    return text(`${r.title}\n${r.url}\n\n${r.text}${r.truncated ? `\n\n[truncated: ${r.total} chars total]` : ''}`);
+    const maxChars = input.max_chars || 40000;
+    const frames = await inPage(tab.id, pageText, [maxChars], 'ISOLATED', 'all');
+    const mainFrame = frames.find((f) => f.frameId === 0) || frames[0];
+    if (!mainFrame) throw new Error('Could not read page text.');
+    const r = mainFrame.result;
+    let combined = r.text || '';
+    const subtexts = frames
+      .filter((f) => f.frameId !== mainFrame.frameId && (f.result?.text || '').trim().length >= 40)
+      .map((f) => `\n\n--- IFRAME ${f.result.url || ''} ---\n${f.result.text.trim()}`);
+    if (subtexts.length && (combined.length < 400 || subtexts.some((s) => s.length > 80))) {
+      combined += subtexts.join('');
+    }
+    const truncated = r.truncated || combined.length > maxChars;
+    return text(`${r.title}\n${r.url}\n\n${combined.slice(0, maxChars)}${truncated ? `\n\n[truncated: ${Math.max(r.total, combined.length)} chars total]` : ''}`);
   },
 
   async screenshot(input, ctx) {
@@ -1049,26 +2915,41 @@ const impl = {
   async click(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
+    const beforeUrl = tab.url;
     const p = await targetPoint(tab, input);
     const button = input.button || 'left';
     const clickCount = Math.min(Math.max(input.click_count || 1, 1), 3);
-    await showCursor(tab.id, 'click', p.x, p.y);
+    await showCursor(tab.id, 'click', p.x, p.y, { rect: p.rect, action: p.name ? `${t('tool.click')}: ${p.name.slice(0, 28)}` : t('tool.click') });
     try {
       await trustedClick(tab.id, p.x, p.y, { button, clickCount, modifiers: parseModifiers(input.modifiers) });
     } catch (e) {
-      const ok = await inPage(tab.id, pageFallbackClick, [input.ref || null, p.x, p.y]);
+      if (sessions.get(tab.id)?.dialog) {
+        const d = sessions.get(tab.id).dialog;
+        return text(`Clicked${p.name ? ` "${p.name}"` : ''} at (${p.x}, ${p.y}). [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+      }
+      const ok = await inPage(tab.id, pageFallbackClick, [p.localRef || null, p.frameX ?? p.x, p.frameY ?? p.y], 'ISOLATED', p.frameId || 0);
       if (!ok) throw e;
     }
-    await sleep(300);
+    if (sessions.get(tab.id)?.dialog) {
+      const d = sessions.get(tab.id).dialog;
+      return text(`Clicked${p.name ? ` "${p.name}"` : ''} at (${p.x}, ${p.y}). [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+    }
+    await waitForDomSettle(tab.id);
+    if (sessions.get(tab.id)?.dialog) {
+      const d = sessions.get(tab.id).dialog;
+      return text(`Clicked${p.name ? ` "${p.name}"` : ''} at (${p.x}, ${p.y}). [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+    }
+    const routeNote = await checkRouteNote(tab.id, beforeUrl);
     const label = p.name ? ` "${p.name}"` : '';
-    return text(`Clicked${label} at (${p.x}, ${p.y})${clickCount > 1 ? ` x${clickCount}` : ''}.`);
+    const warn = p.obscuredBy ? ` Warning: target appeared covered by ${p.obscuredBy}. If the click did not work, call dismiss_popups or close that overlay first.` : '';
+    return text(`Clicked${label} at (${p.x}, ${p.y})${clickCount > 1 ? ` x${clickCount}` : ''}.${warn}${routeNote}`);
   },
 
   async hover(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
     const p = await targetPoint(tab, input);
-    await showCursor(tab.id, 'move', p.x, p.y);
+    await showCursor(tab.id, 'move', p.x, p.y, { rect: p.rect, action: p.name ? `${t('tool.hover')}: ${p.name.slice(0, 28)}` : t('tool.hover') });
     await attach(tab.id);
     await moveTo(tab.id, p.x, p.y);
     await sleep(250);
@@ -1078,23 +2959,28 @@ const impl = {
   async type(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
+    let targetFrameId = 0;
     if (input.ref) {
       const p = await targetPoint(tab, input);
-      await showCursor(tab.id, 'click', p.x, p.y);
+      targetFrameId = p.frameId || 0;
+      await showCursor(tab.id, 'click', p.x, p.y, { rect: p.rect, action: `${t('tool.type')}: "${String(input.text || '').slice(0, 20)}"` });
       try {
         await trustedClick(tab.id, p.x, p.y);
       } catch {}
-      const f = await inPage(tab.id, pageFocusRef, [input.ref, !!input.clear]);
-      if (f.error) throw new Error(f.error);
+      const f = await inPage(tab.id, pageFocusRef, [p.localRef, !!input.clear], 'ISOLATED', targetFrameId);
+      if (f?.error) throw new Error(f.error.replace(p.localRef, input.ref));
     } else if (input.clear) {
+      await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.type') });
       await attach(tab.id);
       await pressCombo(tab.id, 'ctrl+a');
+    } else {
+      await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.type') });
     }
     try {
       await attach(tab.id);
       await typeText(tab.id, input.text);
     } catch (e) {
-      const ok = await inPage(tab.id, pageInsertTextFallback, [input.text]);
+      const ok = await inPage(tab.id, pageInsertTextFallback, [input.text], 'ISOLATED', targetFrameId);
       if (!ok) throw e;
     }
     return text(`Typed ${input.text.length} character(s).`);
@@ -1103,36 +2989,59 @@ const impl = {
   async key(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    await showCursor(tab.id, 'pulse');
+    const beforeUrl = tab.url;
+    await showCursor(tab.id, 'pulse', 0, 0, { action: `${t('tool.key')}: ${input.keys}` });
     await attach(tab.id);
     const seq = String(input.keys).trim().split(/\s+/).filter(Boolean);
     const times = Math.min(Math.max(input.repeat || 1, 1), 50);
     for (let i = 0; i < times; i++) {
       for (const combo of seq) {
-        await pressCombo(tab.id, combo);
+        try {
+          await pressCombo(tab.id, combo);
+        } catch (e) {
+          if (sessions.get(tab.id)?.dialog) {
+            const d = sessions.get(tab.id).dialog;
+            return text(`Pressed ${seq.join(' ')}. [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+          }
+          throw e;
+        }
+        if (sessions.get(tab.id)?.dialog) {
+          const d = sessions.get(tab.id).dialog;
+          return text(`Pressed ${seq.join(' ')}. [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+        }
         await sleep(40);
       }
     }
-    await sleep(150);
-    return text(`Pressed ${seq.join(' ')}${times > 1 ? ` x${times}` : ''}.`);
+    await waitForDomSettle(tab.id);
+    if (sessions.get(tab.id)?.dialog) {
+      const d = sessions.get(tab.id).dialog;
+      return text(`Pressed ${seq.join(' ')}. [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
+    }
+    const routeNote = await checkRouteNote(tab.id, beforeUrl);
+    return text(`Pressed ${seq.join(' ')}${times > 1 ? ` x${times}` : ''}.${routeNote}`);
   },
 
   async form_input(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    const at = await inPage(tab.id, pageResolveRef, [input.ref, true]).catch(() => null);
-    if (at && !at.error) await showCursor(tab.id, 'click', at.x, at.y);
-    const r = await inPage(tab.id, pageSetValue, [input.ref, input.value]);
-    if (r.error) throw new Error(r.error);
-    return text(`Set ${input.ref}${r.set !== undefined ? ` to "${r.set}"` : ''}.`);
+    const beforeUrl = tab.url;
+    const entry = resolveRefEntry(tab.id, input.ref);
+    const at = await targetPoint(tab, { ref: input.ref }).catch(() => null);
+    if (at && !at.error) await showCursor(tab.id, 'click', at.x, at.y, { rect: at.rect, action: at.name ? `${t('tool.form_input')}: ${at.name.slice(0, 24)}` : t('tool.form_input') });
+    const r = await inPage(tab.id, pageSetValue, [entry.localRef, input.value], 'ISOLATED', entry.frameId);
+    if (r?.error) throw new Error(r.error.replace(entry.localRef, input.ref));
+    await waitForDomSettle(tab.id, { quietMs: 120, maxMs: 800 });
+    const routeNote = await checkRouteNote(tab.id, beforeUrl);
+    return text(`Set ${input.ref}${r?.set !== undefined ? ` to "${r.set}"` : ''}.${routeNote}`);
   },
 
   async scroll(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
     if (input.ref && !input.direction) {
-      const r = await inPage(tab.id, pageResolveRef, [input.ref, true]);
-      if (r.error) throw new Error(r.error);
+      const entry = resolveRefEntry(tab.id, input.ref);
+      const r = await inPage(tab.id, pageResolveRef, [entry.localRef, true], 'ISOLATED', entry.frameId);
+      if (r?.error) throw new Error(r.error.replace(entry.localRef, input.ref));
       return text(`Scrolled ${input.ref} into view.`);
     }
     const dir = input.direction || 'down';
@@ -1143,10 +3052,14 @@ const impl = {
     if (input.coordinate || input.ref) p = await targetPoint(tab, input);
     else {
       const v = await inPage(tab.id, pageViewport);
-      p = { x: Math.round(v.w / 2), y: Math.round(v.h / 2) };
+      p = { x: Math.round(v.w / 2), y: Math.round(v.h / 2), frameX: Math.round(v.w / 2), frameY: Math.round(v.h / 2), frameId: 0, localRef: null };
     }
+    const fid = p.frameId || 0;
+    const fx = p.frameX ?? p.x;
+    const fy = p.frameY ?? p.y;
     await showCursor(tab.id, 'move', p.x, p.y);
-    const before = await inPage(tab.id, pageScrollPos).catch(() => null);
+    const before = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
+    let after = null;
     try {
       await attach(tab.id);
       await moveTo(tab.id, p.x, p.y);
@@ -1159,29 +3072,53 @@ const impl = {
           await sleep(rand(45, 90));
         }
       } else wheel(dx, dy);
-      await sleep(350);
-      const after = await inPage(tab.id, pageScrollPos).catch(() => null);
-      if (before && after && before.x === after.x && before.y === after.y && before.canScroll) await inPage(tab.id, pageScrollFallback, [dx, dy]);
+      await sleep(160);
+      after = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
+      if (before && after && before.cX === after.cX && before.cY === after.cY && before.winX === after.winX && before.winY === after.winY && before.canScroll) {
+        await inPage(tab.id, pageScrollFallback, [dx, dy, fx, fy, p.localRef], 'ISOLATED', fid);
+        await sleep(150);
+        after = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
+      }
     } catch {
-      await inPage(tab.id, pageScrollFallback, [dx, dy]);
+      await inPage(tab.id, pageScrollFallback, [dx, dy, fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
+      await sleep(150);
+      after = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
     }
-    return text(`Scrolled ${dir} by ${ticks}.`);
+    const changed = before && after ? before.cX !== after.cX || before.cY !== after.cY || before.winX !== after.winX || before.winY !== after.winY : true;
+    const metrics = after ? ` scrollTop=${after.cY}/${after.cScrollHeight}, atBottom=${after.cAtBottom}, changed=${changed}.` : '';
+    return text(`Scrolled ${dir} by ${ticks}.${metrics}`);
   },
 
   async navigate(input, ctx) {
     const tab = await resolveTab(input, ctx);
+    const beforeUrl = tab.url;
     const u = String(input.url || '').trim();
+    const targetUrl = ['back', 'forward', 'reload'].includes(u) ? tab.url || '' : (/^[a-z][a-z0-9+.-]*:/i.test(u) ? u : 'https://' + u);
+    if (targetUrl && !RESTRICTED.test(targetUrl)) {
+      await attach(tab.id).catch(() => {});
+    }
     if (u === 'back') await chrome.tabs.goBack(tab.id);
     else if (u === 'forward') await chrome.tabs.goForward(tab.id);
     else if (u === 'reload') await chrome.tabs.reload(tab.id);
     else {
-      const url = /^[a-z][a-z0-9+.-]*:/i.test(u) ? u : 'https://' + u;
-      if (/^javascript:/i.test(url)) throw new Error('javascript: URLs are not allowed; use the javascript tool.');
-      await chrome.tabs.update(tab.id, { url });
+      if (/^javascript:/i.test(targetUrl)) throw new Error('javascript: URLs are not allowed; use the javascript tool.');
+      await chrome.tabs.update(tab.id, { url: targetUrl });
     }
-    await sleep(200);
-    await waitForLoad(tab.id);
+    tabRefs.delete(tab.id);
+    await sleep(150);
+    const loadRes = await waitForLoad(tab.id);
+    if (loadRes?.dialogOpened || sessions.get(tab.id)?.dialog) {
+      const d = loadRes?.dialogOpened || sessions.get(tab.id).dialog;
+      return text(`Navigation opened a ${d.type} dialog: "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.`);
+    }
     const t = await chrome.tabs.get(tab.id);
+    if (t.url && !RESTRICTED.test(t.url)) {
+      await waitForDomSettle(tab.id, { quietMs: 150, maxMs: 1000 });
+      const obstacles = await detectObstacles(tab.id, ctx);
+      const banner = formatHandoffBanner(obstacles);
+      const routeNote = beforeUrl && t.url !== beforeUrl && ['back', 'forward'].includes(u) ? `\nRoute changed: ${beforeUrl} -> ${t.url}` : '';
+      return text(`Now at: ${t.title || ''}\n${t.url}${routeNote}${banner ? '\n\n' + banner : ''}`);
+    }
     return text(`Now at: ${t.title || ''}\n${t.url}`);
   },
 
@@ -1189,7 +3126,22 @@ const impl = {
     await loadRuns();
     const mine = ctx?.run ? runs.get(ctx.run)?.tabId : undefined;
     const tabs = await chrome.tabs.query({ windowType: 'normal' });
-    const lines = tabs.map((t) => `${t.id === mine ? '>' : t.active ? '*' : ' '} ${t.id}  [win ${t.windowId}]  ${t.title || '(untitled)'} — ${t.url}`);
+    const groupMap = new Map();
+    if (chrome.tabGroups) {
+      const groups = await chrome.tabGroups.query({}).catch(() => []);
+      for (const g of groups) groupMap.set(g.id, g);
+    }
+    const lines = tabs.map((t) => {
+      const g = t.groupId !== -1 ? groupMap.get(t.groupId) : null;
+      const flags = [
+        g ? `group:"${g.title || '#' + g.id}"` : '',
+        t.pinned ? 'pinned' : '',
+        t.mutedInfo?.muted ? 'muted' : '',
+        t.audible ? 'audible' : '',
+      ].filter(Boolean);
+      const extra = flags.length ? ` (${flags.join(', ')})` : '';
+      return `${t.id === mine ? '>' : t.active ? '*' : ' '} ${t.id}  [win ${t.windowId}]${extra}  ${t.title || '(untitled)'} — ${t.url}`;
+    });
     const legend = mine !== undefined ? '\n\n> = your working tab (tools act on it by default), * = tab the user is looking at' : '';
     return text((lines.join('\n') || 'No tabs.') + legend);
   },
@@ -1199,8 +3151,77 @@ const impl = {
     let r = ctx?.run ? runs.get(ctx.run) : null;
     const lazy = !r && !!ctx?.run && ctx.source === 'mcp';
     const background = (!!r || lazy) && (await workspacePrefs()).bg;
+    const targetUrl = input.url ? (/^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : 'https://' + input.url) : '';
+    const taskName = formatTaskName(input.task);
+    const taskKey = taskKeyOf(taskName);
+
+    // If a task name is given, switch/bind the run to that task-specific group.
+    if (taskKey) {
+      if (r && r.taskKey !== taskKey) {
+        r.taskKey = taskKey;
+        r.taskName = taskName;
+        r.color = pickTaskColor(taskKey);
+        r.groupId = tasks.get(taskKey)?.groupId ?? null;
+        r.ownGroup = r.groupId != null ? ourGroups.has(r.groupId) : false;
+      }
+    }
+
+    // Deduplication: if a tab already exists for this task or URL, reuse it instead of opening a new tab on top of it!
+    if (!input.force_new) {
+      let reused = null;
+      let reason = '';
+      if (taskKey) {
+        const hit = await findExistingTaskTab(taskKey, taskName);
+        if (hit) {
+          reused = hit.tab;
+          reason = `task "${taskName}"`;
+          if (r && hit.groupId != null) {
+            r.groupId = hit.groupId;
+            r.ownGroup = ourGroups.has(hit.groupId) || r.ownGroup;
+          }
+        }
+      }
+      if (!reused && targetUrl) {
+        const hit = await findExistingUrlTab(targetUrl, r?.groupId ?? null);
+        if (hit) {
+          reused = hit;
+          reason = 'matching URL';
+        }
+      }
+      if (!reused && targetUrl && r) {
+        const cur = await chrome.tabs.get(r.tabId).catch(() => null);
+        if (cur && isBlankTab(cur)) {
+          reused = cur;
+          reason = 'blank working tab';
+        }
+      }
+      if (reused) {
+        if (targetUrl && normalizeUrl(reused.url || reused.pendingUrl) !== normalizeUrl(targetUrl)) {
+          await chrome.tabs.update(reused.id, { url: targetUrl });
+          await waitForLoad(reused.id);
+        }
+        if (lazy) {
+          await beginRun(ctx.run, { tabId: reused.id, mcp: true, task: taskName, agentName: ctx.agentName || '' });
+          r = runs.get(ctx.run);
+        } else if (r) {
+          const oldTab = r.tabId;
+          r.tabId = reused.id;
+          r.lastUsed = Date.now();
+          await joinGroup(r, reused.id);
+          await paintGroup(r);
+          rememberTask(r);
+          saveRuns();
+          announce(ctx.run, r);
+          if (oldTab && oldTab !== reused.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
+          syncOverlay(ctx.run, r, 'start', reused.id).catch(() => {});
+        }
+        const fresh = await chrome.tabs.get(reused.id);
+        return text(`Reused existing tab ${fresh.id} (${reason}, no duplicate tab opened): ${fresh.title || ''} ${fresh.url || ''}. It is now your working tab.`);
+      }
+    }
+
     const opts = { active: !background };
-    if (input.url) opts.url = /^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : 'https://' + input.url;
+    if (targetUrl) opts.url = targetUrl;
     const cur = r ? await chrome.tabs.get(r.tabId).catch(() => null) : null;
     if (cur) {
       opts.windowId = cur.windowId;
@@ -1208,42 +3229,64 @@ const impl = {
     } else if (Number.isInteger(ctx?.windowId)) opts.windowId = ctx.windowId;
     const t = await chrome.tabs.create(opts);
     if (lazy) {
-      await beginRun(ctx.run, { tabId: t.id, mcp: true });
+      await beginRun(ctx.run, { tabId: t.id, mcp: true, task: taskName, agentName: ctx.agentName || '' });
       r = runs.get(ctx.run);
     } else if (r) {
+      const oldTab = r.tabId;
       r.tabId = t.id;
       r.lastUsed = Date.now();
       await joinGroup(r, t.id);
+      await paintGroup(r);
+      rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
+      if (oldTab && oldTab !== t.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
     }
-    if (input.url) await waitForLoad(t.id);
+    if (targetUrl) await waitForLoad(t.id);
+    if (r) syncOverlay(ctx.run, r, 'start', t.id).catch(() => {});
     const fresh = await chrome.tabs.get(t.id);
-    const note = r ? ` It is now your working tab${background ? ' (opened in the background, in your tab group; the user keeps their own tab)' : ''}.` : '';
+    const note = r ? ` It is now your working tab${background ? ' (opened in the background, in your task tab group; the user keeps their own tab)' : ''}.` : '';
     return text(`Opened tab ${t.id}: ${fresh.title || ''} ${fresh.url || fresh.pendingUrl || ''}.${note}`);
   },
 
   async tabs_switch(input, ctx) {
     await loadRuns();
     let r = ctx?.run ? runs.get(ctx.run) : null;
+    const taskName = formatTaskName(input.task);
+    const taskKey = taskKeyOf(taskName);
     if (!r && ctx?.run && ctx.source === 'mcp') {
-      await beginRun(ctx.run, { tabId: input.tabId, mcp: true });
+      await beginRun(ctx.run, { tabId: input.tabId, mcp: true, task: taskName, agentName: ctx.agentName || '' });
       r = runs.get(ctx.run);
+    }
+    if (r && taskKey && r.taskKey !== taskKey) {
+      r.taskKey = taskKey;
+      r.taskName = taskName;
+      r.color = pickTaskColor(taskKey);
+      r.groupId = tasks.get(taskKey)?.groupId ?? null;
+      r.ownGroup = r.groupId != null ? ourGroups.has(r.groupId) : false;
     }
     if (r && (await workspacePrefs()).bg) {
       const tab = await chrome.tabs.get(input.tabId).catch(() => null);
       if (!tab) throw new Error(`Tab ${input.tabId} not found. Use tabs_list.`);
+      const oldTab = r.tabId;
       r.tabId = tab.id;
       r.lastUsed = Date.now();
       await joinGroup(r, tab.id);
+      await paintGroup(r);
+      rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
+      if (oldTab && oldTab !== tab.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
+      syncOverlay(ctx.run, r, 'start', tab.id).catch(() => {});
       return text(`Now working in tab ${tab.id}: ${tab.title} — ${tab.url} (in the background; the user's view is unchanged).`);
     }
     const tab = await chrome.tabs.update(input.tabId, { active: true });
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     if (r) {
       r.tabId = tab.id;
+      await joinGroup(r, tab.id);
+      await paintGroup(r);
+      rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
     }
@@ -1253,6 +3296,585 @@ const impl = {
   async tabs_close(input) {
     await chrome.tabs.remove(input.tabId);
     return text(`Closed tab ${input.tabId}.`);
+  },
+
+  async tab_manage(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    switch (input.action) {
+      case 'pin':
+        await chrome.tabs.update(tab.id, { pinned: true });
+        return text(`Pinned tab ${tab.id}.`);
+      case 'unpin':
+        await chrome.tabs.update(tab.id, { pinned: false });
+        return text(`Unpinned tab ${tab.id}.`);
+      case 'mute':
+        await chrome.tabs.update(tab.id, { muted: true });
+        return text(`Muted tab ${tab.id}.`);
+      case 'unmute':
+        await chrome.tabs.update(tab.id, { muted: false });
+        return text(`Unmuted tab ${tab.id}.`);
+      case 'duplicate': {
+        const dup = await chrome.tabs.duplicate(tab.id);
+        return text(`Duplicated tab ${tab.id} -> new tab ${dup.id}.`);
+      }
+      case 'reload':
+        await chrome.tabs.reload(tab.id, { bypassCache: !!input.bypassCache });
+        await waitForLoad(tab.id);
+        return text(`Reloaded tab ${tab.id}${input.bypassCache ? ' (bypassing cache)' : ''}.`);
+      case 'move': {
+        const opts = { index: Number.isInteger(input.index) ? input.index : -1 };
+        if (Number.isInteger(input.windowId)) opts.windowId = input.windowId;
+        const moved = await chrome.tabs.move(tab.id, opts);
+        return text(`Moved tab ${tab.id} to window ${moved.windowId}, index ${moved.index}.`);
+      }
+      case 'zoom': {
+        const z = Math.min(Math.max(Number(input.zoomFactor) || 1, 0.25), 5);
+        await chrome.tabs.setZoom(tab.id, z);
+        return text(`Set zoom of tab ${tab.id} to ${Math.round(z * 100)}%.`);
+      }
+      case 'print_pdf': {
+        assertScriptable(tab);
+        await attach(tab.id);
+        const pdf = await cdp(tab.id, 'Page.printToPDF', { printBackground: true });
+        const bytes = Math.round((pdf.data?.length || 0) * 0.75);
+        return text(`Generated PDF of tab ${tab.id} (${bytes} bytes, base64 length ${pdf.data?.length || 0}).`);
+      }
+      default:
+        throw new Error(`Unknown tab_manage action "${input.action}".`);
+    }
+  },
+
+  async tab_groups(input, ctx) {
+    if (!chrome.tabGroups) throw new Error('Tab groups API is not available.');
+    await loadRuns();
+    switch (input.action) {
+      case 'list': {
+        const groups = await chrome.tabGroups.query({});
+        if (!groups.length) return text('No tab groups.');
+        const lines = [];
+        for (const g of groups) {
+          const gTabs = await chrome.tabs.query({ groupId: g.id });
+          lines.push(`Group ${g.id} [win ${g.windowId}] "${g.title || '(untitled)'}" color=${g.color} collapsed=${g.collapsed} tabs=[${gTabs.map((t) => t.id).join(', ')}]`);
+        }
+        return text(lines.join('\n'));
+      }
+      case 'create': {
+        let tabIds = Array.isArray(input.tabIds) && input.tabIds.length ? input.tabIds : null;
+        if (!tabIds) {
+          const tab = await resolveTab(input, ctx);
+          tabIds = [tab.id];
+        }
+        const firstTab = await chrome.tabs.get(tabIds[0]);
+        const groupId = await chrome.tabs.group({ tabIds, createProperties: { windowId: firstTab.windowId } });
+        const upd = {};
+        if (input.title !== undefined) upd.title = String(input.title);
+        if (input.color) upd.color = input.color;
+        if (typeof input.collapsed === 'boolean') upd.collapsed = input.collapsed;
+        if (Object.keys(upd).length) await chrome.tabGroups.update(groupId, upd);
+        ourGroups.add(groupId);
+        if (input.title) {
+          const tk = taskKeyOf(input.title);
+          groupTasks.set(groupId, { taskKey: tk, taskName: formatTaskName(input.title), color: input.color || pickTaskColor(tk) });
+        }
+        saveRuns();
+        return text(`Created tab group ${groupId}${input.title ? ` "${input.title}"` : ''} with tabs [${tabIds.join(', ')}].`);
+      }
+      case 'update': {
+        let groupId = input.groupId;
+        if (!Number.isInteger(groupId) && ctx?.run) groupId = runs.get(ctx.run)?.groupId;
+        if (!Number.isInteger(groupId)) throw new Error('groupId is required.');
+        const upd = {};
+        if (input.title !== undefined) upd.title = String(input.title);
+        if (input.color) upd.color = input.color;
+        if (typeof input.collapsed === 'boolean') upd.collapsed = input.collapsed;
+        const g = await chrome.tabGroups.update(groupId, upd);
+        return text(`Updated group ${g.id}: "${g.title}" (${g.color}, collapsed=${g.collapsed}).`);
+      }
+      case 'ungroup': {
+        let tabIds = Array.isArray(input.tabIds) && input.tabIds.length ? input.tabIds : null;
+        if (!tabIds && Number.isInteger(input.groupId)) {
+          tabIds = (await chrome.tabs.query({ groupId: input.groupId })).map((t) => t.id);
+        }
+        if (!tabIds || !tabIds.length) throw new Error('Provide tabIds or groupId to ungroup.');
+        await chrome.tabs.ungroup(tabIds);
+        return text(`Ungrouped tabs [${tabIds.join(', ')}].`);
+      }
+      case 'set_task': {
+        const taskName = formatTaskName(input.title);
+        if (!taskName) throw new Error('title (task name) is required.');
+        const taskKey = taskKeyOf(taskName);
+        let r = ctx?.run ? runs.get(ctx.run) : null;
+        if (!r && ctx?.run) {
+          await beginRun(ctx.run, { windowId: ctx.windowId, mcp: ctx.source === 'mcp', task: taskName });
+          r = runs.get(ctx.run);
+        } else if (r) {
+          r.taskName = taskName;
+          r.taskKey = taskKey;
+          r.color = input.color || pickTaskColor(taskKey);
+          await joinGroup(r, r.tabId);
+          await paintGroup(r);
+          rememberTask(r);
+          saveRuns();
+          announce(ctx.run, r);
+        }
+        return text(`Task group set to "${taskName}" (group ${r?.groupId ?? 'none'}, tab ${r?.tabId ?? 'none'}).`);
+      }
+      default:
+        throw new Error(`Unknown tab_groups action "${input.action}".`);
+    }
+  },
+
+  async windows(input) {
+    switch (input.action) {
+      case 'list': {
+        const wins = await chrome.windows.getAll({ populate: true });
+        return text(
+          wins
+            .map((w) => `Window ${w.id} [${w.type}, ${w.state}${w.incognito ? ', incognito' : ''}${w.focused ? ', focused' : ''}] ${w.width}x${w.height} (${(w.tabs || []).length} tabs)`)
+            .join('\n') || 'No windows.',
+        );
+      }
+      case 'create': {
+        const opts = { incognito: !!input.incognito };
+        if (input.url) opts.url = /^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : 'https://' + input.url;
+        if (input.state) opts.state = input.state;
+        if (Number.isInteger(input.width)) opts.width = input.width;
+        if (Number.isInteger(input.height)) opts.height = input.height;
+        if (Number.isInteger(input.left)) opts.left = input.left;
+        if (Number.isInteger(input.top)) opts.top = input.top;
+        const w = await chrome.windows.create(opts);
+        return text(`Created window ${w.id} (${w.state}${w.incognito ? ', incognito' : ''}).`);
+      }
+      case 'focus': {
+        const id = Number.isInteger(input.windowId) ? input.windowId : (await chrome.windows.getLastFocused()).id;
+        await chrome.windows.update(id, { focused: true });
+        return text(`Focused window ${id}.`);
+      }
+      case 'update': {
+        const id = Number.isInteger(input.windowId) ? input.windowId : (await chrome.windows.getLastFocused()).id;
+        const upd = {};
+        if (input.state) upd.state = input.state;
+        if (Number.isInteger(input.width)) upd.width = input.width;
+        if (Number.isInteger(input.height)) upd.height = input.height;
+        if (Number.isInteger(input.left)) upd.left = input.left;
+        if (Number.isInteger(input.top)) upd.top = input.top;
+        const w = await chrome.windows.update(id, upd);
+        return text(`Updated window ${w.id} (${w.state}, ${w.width}x${w.height}).`);
+      }
+      case 'close': {
+        if (!Number.isInteger(input.windowId)) throw new Error('windowId is required.');
+        await chrome.windows.remove(input.windowId);
+        return text(`Closed window ${input.windowId}.`);
+      }
+      default:
+        throw new Error(`Unknown windows action "${input.action}".`);
+    }
+  },
+
+  async bookmarks(input) {
+    if (!chrome.bookmarks) throw new Error('Bookmarks API is not available.');
+    const limit = Math.min(Math.max(Number(input.limit) || 30, 1), 200);
+    switch (input.action) {
+      case 'search': {
+        const items = await chrome.bookmarks.search(input.query || '');
+        return text(
+          items
+            .slice(0, limit)
+            .map((b) => `[${b.id}] ${b.title || '(untitled)'}${b.url ? ' — ' + b.url : ' (folder)'}`)
+            .join('\n') || 'No matching bookmarks.',
+        );
+      }
+      case 'recent': {
+        const items = await chrome.bookmarks.getRecent(limit);
+        return text(items.map((b) => `[${b.id}] ${b.title || '(untitled)'} — ${b.url || ''}`).join('\n') || 'No recent bookmarks.');
+      }
+      case 'tree': {
+        const tree = await chrome.bookmarks.getTree();
+        const out = [];
+        const walk = (nodes, depth) => {
+          for (const n of nodes) {
+            if (out.length >= limit) return;
+            if (n.title || n.url) out.push(`${'  '.repeat(depth)}[${n.id}] ${n.title || '(untitled)'}${n.url ? ' — ' + n.url : '/'}`);
+            if (n.children) walk(n.children, depth + 1);
+          }
+        };
+        walk(tree, 0);
+        return text(out.join('\n') || 'No bookmarks.');
+      }
+      case 'create': {
+        const opts = { title: input.title || input.url || 'Bookmark' };
+        if (input.parentId) opts.parentId = String(input.parentId);
+        if (input.url) opts.url = /^[a-z][a-z0-9+.-]*:/i.test(input.url) ? input.url : 'https://' + input.url;
+        const b = await chrome.bookmarks.create(opts);
+        return text(`Created bookmark [${b.id}] "${b.title}"${b.url ? ' — ' + b.url : ' (folder)'}.`);
+      }
+      case 'update': {
+        if (!input.id) throw new Error('id is required.');
+        const ch = {};
+        if (input.title !== undefined) ch.title = input.title;
+        if (input.url !== undefined) ch.url = input.url;
+        const b = await chrome.bookmarks.update(String(input.id), ch);
+        return text(`Updated bookmark [${b.id}] "${b.title}" — ${b.url || ''}.`);
+      }
+      case 'remove': {
+        if (!input.id) throw new Error('id is required.');
+        await chrome.bookmarks.removeTree(String(input.id));
+        return text(`Removed bookmark [${input.id}].`);
+      }
+      default:
+        throw new Error(`Unknown bookmarks action "${input.action}".`);
+    }
+  },
+
+  async history(input) {
+    switch (input.action) {
+      case 'search': {
+        if (!chrome.history) throw new Error('History API is not available.');
+        const days = Number(input.days) > 0 ? Number(input.days) : 30;
+        const items = await chrome.history.search({
+          text: input.query || '',
+          maxResults: Math.min(Math.max(Number(input.maxResults) || 30, 1), 200),
+          startTime: Date.now() - days * 86400000,
+        });
+        return text(
+          items
+            .map((h) => `${new Date(h.lastVisitTime || 0).toLocaleString()}  (${h.visitCount || 1}x)  ${h.title || '(untitled)'} — ${h.url}`)
+            .join('\n') || 'No matching history items.',
+        );
+      }
+      case 'top_sites': {
+        if (!chrome.topSites) throw new Error('TopSites API is not available.');
+        const sites = await chrome.topSites.get();
+        return text(sites.map((s, i) => `${i + 1}. ${s.title || '(untitled)'} — ${s.url}`).join('\n') || 'No top sites.');
+      }
+      case 'delete_url': {
+        if (!chrome.history) throw new Error('History API is not available.');
+        if (!input.url) throw new Error('url is required.');
+        await chrome.history.deleteUrl({ url: input.url });
+        return text(`Deleted ${input.url} from history.`);
+      }
+      default:
+        throw new Error(`Unknown history action "${input.action}".`);
+    }
+  },
+
+  async downloads(input) {
+    if (!chrome.downloads) throw new Error('Downloads API is not available.');
+    switch (input.action) {
+      case 'list': {
+        const q = { limit: Math.min(Math.max(Number(input.limit) || 20, 1), 100), orderBy: ['-startTime'] };
+        if (input.query) q.query = [input.query];
+        const items = await chrome.downloads.search(q);
+        return text(
+          items
+            .map((d) => `[${d.id}] ${d.state}  ${d.filename || d.url}  (${d.bytesReceived}/${d.totalBytes || '?'} bytes)`)
+            .join('\n') || 'No downloads.',
+        );
+      }
+      case 'download': {
+        if (!input.url) throw new Error('url is required.');
+        const opts = { url: input.url };
+        if (input.filename) opts.filename = input.filename;
+        const id = await chrome.downloads.download(opts);
+        return text(`Started download [${id}] from ${input.url}.`);
+      }
+      case 'pause':
+        await chrome.downloads.pause(input.downloadId);
+        return text(`Paused download [${input.downloadId}].`);
+      case 'resume':
+        await chrome.downloads.resume(input.downloadId);
+        return text(`Resumed download [${input.downloadId}].`);
+      case 'cancel':
+        await chrome.downloads.cancel(input.downloadId);
+        return text(`Cancelled download [${input.downloadId}].`);
+      case 'open':
+        await chrome.downloads.open(input.downloadId);
+        return text(`Opened download [${input.downloadId}].`);
+      case 'show':
+        chrome.downloads.show(input.downloadId);
+        return text(`Revealed download [${input.downloadId}] in folder.`);
+      default:
+        throw new Error(`Unknown downloads action "${input.action}".`);
+    }
+  },
+
+  async sessions(input) {
+    if (!chrome.sessions) throw new Error('Sessions API is not available.');
+    switch (input.action) {
+      case 'recent': {
+        const list = await chrome.sessions.getRecentlyClosed({ maxResults: Math.min(Math.max(Number(input.limit) || 15, 1), 25) });
+        return text(
+          list
+            .map((s) => {
+              if (s.tab) return `[${s.tab.sessionId}] Tab: ${s.tab.title || '(untitled)'} — ${s.tab.url}`;
+              if (s.window) return `[${s.window.sessionId}] Window (${(s.window.tabs || []).length} tabs)`;
+              return '';
+            })
+            .filter(Boolean)
+            .join('\n') || 'No recently closed sessions.',
+        );
+      }
+      case 'restore': {
+        const s = await chrome.sessions.restore(input.sessionId || undefined);
+        if (s?.tab) return text(`Restored tab ${s.tab.id}: ${s.tab.title || ''} — ${s.tab.url || ''}`);
+        if (s?.window) return text(`Restored window ${s.window.id} (${(s.window.tabs || []).length} tabs).`);
+        return text('Restored session.');
+      }
+      default:
+        throw new Error(`Unknown sessions action "${input.action}".`);
+    }
+  },
+
+  async cookies(input, ctx) {
+    if (!chrome.cookies) throw new Error('Cookies API is not available.');
+    let url = input.url;
+    if (!url && !input.domain) {
+      const tab = await resolveTab(input, ctx).catch(() => null);
+      url = tab?.url;
+    }
+    switch (input.action) {
+      case 'list': {
+        const details = {};
+        if (url) details.url = url;
+        else if (input.domain) details.domain = input.domain;
+        const list = await chrome.cookies.getAll(details);
+        return text(
+          list
+            .slice(0, 100)
+            .map((c) => `${c.name}=${c.value.length > 60 ? c.value.slice(0, 59) + '…' : c.value}  (${c.domain}${c.path}${c.httpOnly ? ', HttpOnly' : ''}${c.secure ? ', Secure' : ''})`)
+            .join('\n') || 'No cookies found.',
+        );
+      }
+      case 'get': {
+        if (!url || !input.name) throw new Error('url and name are required.');
+        const c = await chrome.cookies.get({ url, name: input.name });
+        return text(c ? JSON.stringify(c, null, 2) : `Cookie "${input.name}" not found.`);
+      }
+      case 'set': {
+        if (!url || !input.name) throw new Error('url and name are required.');
+        const details = { url, name: input.name, value: String(input.value ?? '') };
+        if (input.domain) details.domain = input.domain;
+        if (input.path) details.path = input.path;
+        if (typeof input.secure === 'boolean') details.secure = input.secure;
+        if (typeof input.httpOnly === 'boolean') details.httpOnly = input.httpOnly;
+        if (typeof input.expirationDate === 'number') details.expirationDate = input.expirationDate;
+        const c = await chrome.cookies.set(details);
+        return text(`Set cookie "${c?.name || input.name}" for ${url}.`);
+      }
+      case 'remove': {
+        if (!url || !input.name) throw new Error('url and name are required.');
+        await chrome.cookies.remove({ url, name: input.name });
+        return text(`Removed cookie "${input.name}" from ${url}.`);
+      }
+      default:
+        throw new Error(`Unknown cookies action "${input.action}".`);
+    }
+  },
+
+  async drag(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    assertScriptable(tab);
+    const from = await targetPoint(tab, { ref: input.from_ref, coordinate: input.from_coordinate });
+    const to = await targetPoint(tab, { ref: input.to_ref, coordinate: input.to_coordinate });
+    await attach(tab.id);
+    await showCursor(tab.id, 'move', from.x, from.y);
+    await moveTo(tab.id, from.x, from.y);
+    await mouse(tab.id, 'mousePressed', from.x, from.y, { button: 'left', clickCount: 1 });
+    await sleep(80);
+    const steps = 12;
+    for (let i = 1; i <= steps; i++) {
+      const x = Math.round(from.x + ((to.x - from.x) * i) / steps);
+      const y = Math.round(from.y + ((to.y - from.y) * i) / steps);
+      await mouse(tab.id, 'mouseMoved', x, y, { button: 'left', buttons: 1 });
+      await sleep(25);
+    }
+    await showCursor(tab.id, 'click', to.x, to.y);
+    await mouse(tab.id, 'mouseReleased', to.x, to.y, { button: 'left', clickCount: 1 });
+    await sleep(200);
+    return text(`Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y}).`);
+  },
+
+  async dialog(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    await attach(tab.id);
+    const s = sessions.get(tab.id);
+    if (input.action === 'status') {
+      return text(
+        s?.dialog
+          ? `Open ${s.dialog.type} dialog: "${s.dialog.message}"${s.dialog.defaultPrompt ? ` (defaultPrompt: "${s.dialog.defaultPrompt}")` : ''}`
+          : 'No JavaScript dialog is currently open.',
+      );
+    }
+    const accept = input.action === 'accept';
+    const params = { accept };
+    if (input.promptText !== undefined) params.promptText = String(input.promptText);
+    await cdp(tab.id, 'Page.handleJavaScriptDialog', params);
+    if (s) s.dialog = null;
+    return text(`${accept ? 'Accepted' : 'Dismissed'} JavaScript dialog.`);
+  },
+
+  async dismiss_popups(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    assertScriptable(tab);
+    await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.dismiss_popups') });
+    const frames = await inPage(tab.id, pageDismissPopups, [input.prefer || 'close'], 'ISOLATED', 'all');
+    const dismissed = [];
+    let containersFound = 0;
+    for (const f of frames || []) {
+      if (f.result?.dismissed?.length) dismissed.push(...f.result.dismissed);
+      containersFound += f.result?.containersFound || 0;
+    }
+    if (dismissed.length) {
+      await sleep(250);
+      const stillBlocked = await inPage(tab.id, pageCheckCenterOcclusion, [], 'ISOLATED', 0).catch(() => false);
+      const note = stillBlocked ? ' Note: an overlay still appears over the viewport center; try dismiss_popups with another prefer mode or Escape.' : '';
+      return text(`Dismissed ${dismissed.length} popup(s)/banner(s) by clicking: ${dismissed.map((x) => `"${x}"`).join(', ')}.${note}`);
+    }
+    if (containersFound > 0) {
+      await attach(tab.id);
+      await pressCombo(tab.id, 'Escape');
+      await sleep(250);
+      const stillBlocked = await inPage(tab.id, pageCheckCenterOcclusion, [], 'ISOLATED', 0).catch(() => false);
+      return text(`Found ${containersFound} modal/overlay container(s) without a clear close button; pressed Escape to dismiss.${stillBlocked ? ' Center point may still be occluded.' : ''}`);
+    }
+    return text('No blocking popups, modals, or cookie banners detected.');
+  },
+
+  async read_network(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    assertScriptable(tab);
+    const had = sessions.has(tab.id);
+    await attach(tab.id);
+    const s = sessions.get(tab.id);
+    let list = s.network;
+    if (input.only_errors) list = list.filter((r) => r.error || (typeof r.status === 'number' && r.status >= 400));
+    if (input.pattern) list = list.filter((r) => r.url.includes(input.pattern));
+    list = list.slice(-(input.limit || 50));
+    if (input.clear) {
+      s.network = [];
+      s.reqById.clear();
+    }
+    if (!had && !list.length) return text('Network capture started now. Reload or interact with the page and call read_network again.');
+    return text(
+      list.map((r) => `[${r.status ?? (r.error ? 'ERR' : '...')}] ${r.method} ${r.type ? '(' + r.type + ') ' : ''}${r.url}${r.error ? ' — ' + r.error : ''}`).join('\n') ||
+        'No matching network requests.',
+    );
+  },
+
+  async upload_file(input, ctx) {
+    const tab = await resolveTab(input, ctx);
+    assertScriptable(tab);
+    if (!input.ref || !Array.isArray(input.files) || !input.files.length) throw new Error('ref and non-empty files array are required.');
+    const entry = resolveRefEntry(tab.id, input.ref);
+    await attach(tab.id);
+    await cdp(tab.id, 'DOM.enable').catch(() => {});
+    const tagged = await inPage(
+      tab.id,
+      (ref) => {
+        const S = window.__omni;
+        const el = S && S.byId.get(ref) && S.byId.get(ref).deref();
+        if (!el || !el.isConnected) return { error: `Ref ${ref} not found or stale.` };
+        if (el.tagName !== 'INPUT' || el.type !== 'file') return { error: `Ref ${ref} is not a file input.` };
+        const token = 'omni-upload-' + Math.random().toString(36).slice(2);
+        el.setAttribute('data-omni-upload', token);
+        return { token };
+      },
+      [entry.localRef],
+      'ISOLATED',
+      entry.frameId,
+    );
+    if (tagged?.error) throw new Error(tagged.error.replace(entry.localRef, input.ref));
+    let attachedCount = 0;
+    try {
+      const { root } = await cdp(tab.id, 'DOM.getDocument', { depth: -1, pierce: true });
+      const findPiercedNode = (node) => {
+        if (!node) return null;
+        if (Array.isArray(node.attributes)) {
+          for (let i = 0; i < node.attributes.length; i += 2) {
+            if (node.attributes[i] === 'data-omni-upload' && node.attributes[i + 1] === tagged.token) return node;
+          }
+        }
+        for (const ch of node.children || []) {
+          const hit = findPiercedNode(ch);
+          if (hit) return hit;
+        }
+        for (const sr of node.shadowRoots || []) {
+          const hit = findPiercedNode(sr);
+          if (hit) return hit;
+        }
+        if (node.contentDocument) {
+          const hit = findPiercedNode(node.contentDocument);
+          if (hit) return hit;
+        }
+        return null;
+      };
+      const targetNode = findPiercedNode(root);
+      if (!targetNode) throw new Error('Could not locate file input in DOM.');
+      if (targetNode.backendNodeId) {
+        try {
+          await cdp(tab.id, 'DOM.setFileInputFiles', { backendNodeId: targetNode.backendNodeId, files: input.files });
+        } catch (err) {
+          if (targetNode.nodeId) await cdp(tab.id, 'DOM.setFileInputFiles', { nodeId: targetNode.nodeId, files: input.files });
+          else throw err;
+        }
+      } else if (targetNode.nodeId) {
+        await cdp(tab.id, 'DOM.setFileInputFiles', { nodeId: targetNode.nodeId, files: input.files });
+      } else {
+        throw new Error('File input node has no backendNodeId or nodeId.');
+      }
+      attachedCount = await inPage(
+        tab.id,
+        (token) => {
+          const deepFind = (r) => {
+            if (!r) return null;
+            const hit = r.querySelector?.(`[data-omni-upload="${token}"]`);
+            if (hit) return hit;
+            for (const el of r.querySelectorAll?.('*') || []) {
+              if (el.shadowRoot) {
+                const inner = deepFind(el.shadowRoot);
+                if (inner) return inner;
+              }
+            }
+            return null;
+          };
+          const el = deepFind(document);
+          return el?.files ? el.files.length : 0;
+        },
+        [tagged.token],
+        'ISOLATED',
+        entry.frameId,
+      ).catch(() => input.files.length);
+    } finally {
+      await inPage(
+        tab.id,
+        (token) => {
+          const deepClear = (r) => {
+            if (!r) return;
+            r.querySelector?.(`[data-omni-upload="${token}"]`)?.removeAttribute('data-omni-upload');
+            for (const el of r.querySelectorAll?.('*') || []) {
+              if (el.shadowRoot) deepClear(el.shadowRoot);
+            }
+          };
+          deepClear(document);
+        },
+        [tagged.token],
+        'ISOLATED',
+        entry.frameId,
+      ).catch(() => {});
+    }
+    return text(`Attached ${attachedCount || input.files.length} file(s) to ${input.ref}.`);
+  },
+
+  async notify(input) {
+    if (!chrome.notifications) throw new Error('Notifications API is not available.');
+    const id = 'omni-' + Date.now();
+    await chrome.notifications.create(id, {
+      type: 'basic',
+      iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+      title: input.title || 'Omni Browser Agent',
+      message: String(input.message || ''),
+    });
+    return text(`Notification shown: "${input.title || 'Omni Browser Agent'}" — ${input.message}`);
   },
 
   async javascript(input, ctx) {
@@ -1306,6 +3928,15 @@ export async function executeTool(name, input = {}, ctx = {}) {
   const fn = impl[name];
   if (!fn) return fail(`Unknown tool "${name}".`);
   try {
+    // Pause gate: if user clicked Pause on the tab HUD to take over, wait cleanly until resumed.
+    if (ctx?.run) {
+      await waitIfPaused(ctx.run);
+      const r = runs.get(ctx.run);
+      if (r && !['wait', 'tabs_list'].includes(name)) {
+        r.step = (r.step || 0) + 1;
+        syncOverlay(ctx.run, r, 'state').catch(() => {});
+      }
+    }
     return await fn(input || {}, ctx);
   } catch (e) {
     let msg = e && e.message ? e.message : String(e);
@@ -1321,8 +3952,9 @@ export async function describeTarget(name, input = {}, ctx = {}) {
     const tab = await resolveTab(input, ctx);
     let target = null;
     if (input.ref && !RESTRICTED.test(tab.url || '')) {
-      const r = await inPage(tab.id, pageResolveRef, [input.ref, false]);
-      if (!r.error) target = { tag: r.tag, name: r.name };
+      const entry = resolveRefEntry(tab.id, input.ref);
+      const r = await inPage(tab.id, pageResolveRef, [entry.localRef, false], 'ISOLATED', entry.frameId);
+      if (r && !r.error) target = { tag: r.tag, name: r.name };
     } else if (input.coordinate && !RESTRICTED.test(tab.url || '')) {
       const p = toCss(tab.id, input.coordinate);
       target = await inPage(tab.id, pageDescribePoint, [p.x, p.y]);
