@@ -33,6 +33,7 @@ const crypto = require('crypto');
 const { pathToFileURL } = require('url');
 const { upgradeWebSocket } = require('./ws-server');
 const { detectAgents, runLocalAgent, loginCommand, launchLogin, configureMcpApp } = require('./local-agents');
+const { DESKTOP_TOOL_DEFS, executeDesktopTool } = require('./desktop');
 
 const VERSION = '1.2.0';
 const PORT = Number(process.env.OMNI_PORT || 17333);
@@ -176,6 +177,10 @@ const LOCAL_TOOLS = [
     input_schema: { type: 'object', properties: { browserId: { type: 'string', description: 'Optional browser id or name' } } },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   },
+  ...DESKTOP_TOOL_DEFS.map((t) => ({
+    ...t,
+    annotations: { readOnlyHint: t.name === 'desktop_screenshot', destructiveHint: false, idempotentHint: false, openWorldHint: true },
+  })),
 ];
 
 async function allTools() {
@@ -642,6 +647,19 @@ async function brokerCall(name, input, session = {}) {
     if (!b) return textResult(`Unknown browser "${input?.browserId}".\n${browsersText()}`, true);
     session.browserId = b.id;
     return attachFeedback(textResult(`Selected ${b.id} "${b.label}".`), b.id, session);
+  }
+  if (String(name || '').startsWith('desktop_')) {
+    const callId = 'dk_' + crypto.randomUUID();
+    const started = Date.now();
+    const client = session.clientName || session.client || 'MCP';
+    const b = pickBrowser(input?.browserId || session.browserId);
+    const pushDesk = (payload) => {
+      for (const br of browsers.values()) if (br.ws.readyState === 1) br.ws.send(JSON.stringify(payload));
+    };
+    pushDesk({ type: 'desktop-event', phase: 'start', client, call: { id: callId, name, input: input || {} } });
+    const result = await executeDesktopTool(name, input || {});
+    pushDesk({ type: 'desktop-event', phase: 'done', client, call: { id: callId, name, input: input || {} }, ok: !result.isError, ms: Date.now() - started });
+    return b ? attachFeedback(result, b.id, session) : result;
   }
 
   const reqBrowserId = input?.browserId || session.browserId;

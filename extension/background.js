@@ -895,6 +895,33 @@ async function connectBridge() {
         broadcast();
       } else if (msg.type === 'mcp-configured') {
         chrome.runtime.sendMessage({ type: 'mcp-configured', ...msg }).catch(() => {});
+      } else if (msg.type === 'desktop-event') {
+        if (msg.client) extState.client = msg.client;
+        if (msg.phase === 'start' && msg.call) {
+          extState.active = true;
+          extState.state = 'running';
+          extState.steps.push({ id: msg.call.id, call: msg.call, ok: undefined, ms: null, at: Date.now() });
+          if (extState.steps.length > 30) extState.steps.shift();
+          activity.push({ id: msg.call.id, name: msg.call.name, input: summarize(msg.call.input), at: Date.now(), client: msg.client || 'mcp' });
+          if (activity.length > 100) activity.shift();
+        } else if (msg.phase === 'done' && msg.call) {
+          const hit = extState.steps.find((x) => x.id === msg.call.id);
+          if (hit) {
+            hit.ok = !!msg.ok;
+            hit.ms = msg.ms;
+          } else {
+            extState.steps.push({ id: msg.call.id, call: msg.call, ok: !!msg.ok, ms: msg.ms, at: Date.now() });
+          }
+          const aHit = activity.find((x) => x.id === msg.call.id);
+          if (aHit) {
+            aHit.ok = !!msg.ok;
+            aHit.ms = msg.ms;
+          }
+          extState.active = extState.steps.some((x) => x.ok === undefined);
+        }
+        chrome.runtime.sendMessage({ type: 'mcp-event', ...msg }).catch(() => {});
+        broadcastExtState();
+        broadcast();
       } else if (msg.type === 'feedback-ack') {
         if (msg.id) recordFeedbackEntry({ id: msg.id, status: 'queued' });
         chrome.runtime.sendMessage({ type: 'feedback-status', id: msg.id, status: 'queued', queued: msg.queued }).catch(() => {});

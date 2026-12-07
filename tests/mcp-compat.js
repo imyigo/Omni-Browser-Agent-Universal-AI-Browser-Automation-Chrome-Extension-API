@@ -214,11 +214,19 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     const anyOfOk =
       Array.isArray(formInput?.inputSchema?.properties?.value?.anyOf) &&
       JSON.stringify(formInput.inputSchema.properties.value.anyOf) === JSON.stringify([{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]);
+    const hasDesktop = ['desktop_screenshot', 'desktop_mouse', 'desktop_type', 'desktop_key', 'desktop_windows'].every((n) => tools.some((t) => t.name === n));
     check(
-      'tools/list exposes 35 tools with annotations and form_input anyOf schema',
-      tools.length === 35 && !!agentStatusTool && allHaveSchemaAndAnn && anyOfOk,
-      `count=${tools.length} agent_status=${!!agentStatusTool} anyOf=${anyOfOk}`,
+      'tools/list exposes 40 tools (35 browser + 5 desktop) with annotations and form_input anyOf schema',
+      tools.length === 40 && !!agentStatusTool && hasDesktop && allHaveSchemaAndAnn && anyOfOk,
+      `count=${tools.length} agent_status=${!!agentStatusTool} desktop=${hasDesktop} anyOf=${anyOfOk}`,
     );
+    const dw = await clientA.rpc('tools/call', { name: 'desktop_windows', arguments: { action: 'list' } });
+    check('desktop_windows list runs natively via MCP', !dw.result?.isError && (dw.result?.content?.[0]?.text || '').length > 0, (dw.result?.content?.[0]?.text || '').split('\n')[0].slice(0, 80));
+    const ds = await clientA.rpc('tools/call', { name: 'desktop_screenshot', arguments: { max_width: 640 } });
+    const dsImg = (ds.result?.content || []).find((c) => c.type === 'image');
+    const dsTxt = (ds.result?.content || []).find((c) => c.type === 'text')?.text || '';
+    const dsOk = (!ds.result?.isError && !!dsImg && dsImg.data.length > 500) || /screen grab failed|no display|not supported/i.test(dsTxt);
+    check('desktop_screenshot executes cleanly via MCP (JPEG or headless-safe error)', dsOk, dsTxt.slice(0, 90));
 
     const t0 = Date.now();
     const badCall = await clientA.rpc('tools/call', { arguments: {} });

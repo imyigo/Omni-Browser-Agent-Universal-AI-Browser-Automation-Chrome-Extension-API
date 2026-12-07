@@ -7,6 +7,7 @@
   },
   "files": [
     "mcp/server.js",
+    "mcp/desktop.js",
     "mcp/local-agents.js",
     "mcp/ws-server.js",
     "extension/package.json",
