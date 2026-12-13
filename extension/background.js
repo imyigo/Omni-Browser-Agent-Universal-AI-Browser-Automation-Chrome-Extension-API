@@ -14,6 +14,7 @@ import {
   pauseRun,
   resumeRun,
   tabForNotification,
+  inspectTabObstacles,
 } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
@@ -28,6 +29,8 @@ const MAX_EXT_STEPS = 30;
 // ------------------------------------------------------------------ external / MCP run state & feedback buffers
 
 const extRuns = new Map(); // runKey -> { run, tabId, groupId, taskName, agentName, client, clientProfile, state, obstacles, mcp, updatedAt }
+const handoffWatches = new Map(); // waitId -> { waitId, runKey, tabId, timer, notifId }
+const handoffNotifTabs = new Map(); // notifId -> tabId
 const pendingFeedbackBuffer = []; // buffered WS user-feedback payloads when bridge is disconnected (max 50)
 const extState = {
   run: '',
@@ -359,7 +362,11 @@ chrome.contextMenus.onClicked.addListener(async (info, tab) => {
 });
 
 chrome.notifications?.onClicked?.addListener(async (notifId) => {
-  const tabId = tabForNotification(notifId);
+  let tabId = tabForNotification(notifId);
+  if (!Number.isInteger(tabId) && handoffNotifTabs.has(notifId)) {
+    tabId = handoffNotifTabs.get(notifId);
+    handoffNotifTabs.delete(notifId);
+  }
   chrome.notifications.clear(notifId).catch(() => {});
   if (!Number.isInteger(tabId)) return;
   const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
@@ -370,6 +377,7 @@ chrome.notifications?.onClicked?.addListener(async (notifId) => {
 
 async function handleStopRun(msg, sender) {
   const runKey = msg.run ? String(msg.run) : '';
+  stopHandoffWatchesForRun(runKey);
   const run = runKey ? localRuns.get(runKey) : null;
   if (run) {
     for (const r of run.approvals.values()) r('deny');
@@ -402,6 +410,7 @@ async function handleStopRun(msg, sender) {
 
 async function handleHandoffDone(msg, sender) {
   const runKey = String(msg.run || extState.run || '').trim();
+  stopHandoffWatchesForRun(runKey);
   if (runKey) await resumeRun(runKey).catch(() => false);
   const meta = runKey ? extRuns.get(runKey) : null;
   if (meta) {
@@ -881,6 +890,10 @@ async function connectBridge() {
       if (msg.type === 'call') handleCall(sock, msg);
       else if (msg.type === 'status-query') {
         handleStatusQuery(sock, msg);
+      } else if (msg.type === 'handoff-wait-start') {
+        handleHandoffWaitStart(sock, msg);
+      } else if (msg.type === 'handoff-wait-stop') {
+        stopHandoffWatch(msg.waitId);
       } else if (msg.type === 'welcome') {
         selfId = msg.id;
         serverPath = msg.serverPath || '';
@@ -972,6 +985,7 @@ async function connectBridge() {
     };
     sock.onclose = (ev) => {
       clearInterval(pingTimer);
+      clearAllHandoffWatches();
       if (ws !== sock) return;
       ws = null;
       state = 'error';
@@ -995,6 +1009,206 @@ async function connectBridge() {
     }
   });
   return connectInFlight;
+}
+
+function isAuthLikeUrl(rawUrl) {
+  if (!rawUrl) return false;
+  try {
+    const u = new URL(rawUrl);
+    const host = u.hostname.toLowerCase();
+    const pathAndQuery = `${u.pathname}${u.search}`.toLowerCase();
+    if (/^(accounts|signin|login|auth|sso|id)\./.test(host)) return true;
+    if (/\/(signin|sign-in|login|log-in|auth|oauth|sso|challenge|verify|verification|2fa|otp|mfa|captcha|checkpoint|cdn-cgi\/challenge)(\/|\?|$)/i.test(pathAndQuery)) {
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function stopHandoffWatch(waitId) {
+  if (!waitId) return;
+  const w = handoffWatches.get(waitId);
+  if (!w) return;
+  handoffWatches.delete(waitId);
+  if (w.timer) clearInterval(w.timer);
+  if (w.notifId) {
+    handoffNotifTabs.delete(w.notifId);
+    chrome.notifications?.clear?.(w.notifId).catch(() => {});
+  }
+}
+
+function stopHandoffWatchesForRun(runKey) {
+  for (const [waitId, w] of [...handoffWatches.entries()]) {
+    if (!runKey || !w.runKey || w.runKey === runKey) stopHandoffWatch(waitId);
+  }
+}
+
+function clearAllHandoffWatches() {
+  for (const waitId of [...handoffWatches.keys()]) stopHandoffWatch(waitId);
+}
+
+async function handleHandoffWaitStart(sock, msg) {
+  const waitId = String(msg.waitId || '');
+  if (!waitId) return;
+  stopHandoffWatch(waitId);
+
+  const runKey = String(msg.run || (msg.client ? `mcp:${msg.client}` : extState.run || '')).trim();
+  const info = runKey ? await runInfo(runKey).catch(() => null) : null;
+  const meta = runKey ? extRuns.get(runKey) : null;
+  let tabId = Number.isInteger(msg.tabId) ? msg.tabId : info?.tabId ?? meta?.tabId ?? extState.tabId ?? null;
+  if (!Number.isInteger(tabId)) {
+    const [activeTab] = await chrome.tabs.query({ active: true, lastFocusedWindow: true }).catch(() => []);
+    if (activeTab?.id != null) tabId = activeTab.id;
+  }
+
+  const reason = String(msg.reason || '').trim();
+  const existingObs = Array.isArray(meta?.obstacles) && meta.obstacles.length
+    ? meta.obstacles
+    : Array.isArray(info?.obstacles) && info.obstacles.length
+      ? info.obstacles
+      : Array.isArray(extState.obstacles) && extState.obstacles.length
+        ? extState.obstacles
+        : [];
+  const obstacles = existingObs.length ? existingObs : [{ kind: 'handoff', detail: reason || t('handoff.detail') }];
+
+  if (runKey) {
+    if (meta) {
+      meta.state = 'handoff';
+      meta.obstacles = obstacles;
+      if (Number.isInteger(tabId)) meta.tabId = tabId;
+    }
+    setRunState(runKey, 'handoff').catch(() => {});
+  }
+  if (!runKey || !extState.run || extState.run === runKey) {
+    if (runKey) extState.run = runKey;
+    if (msg.clientName) extState.client = msg.clientName;
+    if (msg.client) extState.clientId = msg.client;
+    if (Number.isInteger(tabId)) extState.tabId = tabId;
+    extState.active = true;
+    extState.paused = false;
+    extState.handoff = true;
+    extState.state = 'handoff';
+    extState.obstacles = obstacles;
+  }
+  if (Number.isInteger(tabId)) {
+    syncNotchOverlay(tabId, { run: runKey, state: 'handoff', obstacles }).catch(() => {});
+  }
+  broadcastExtState();
+
+  if (msg.focus !== false && Number.isInteger(tabId)) {
+    const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+    if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+  }
+
+  let notifId = '';
+  if (msg.notify !== false && chrome.notifications) {
+    try {
+      notifId = `omni-handoff-${waitId}`;
+      if (Number.isInteger(tabId)) handoffNotifTabs.set(notifId, tabId);
+      const who = msg.clientName || extState.client || 'Omni Browser Agent';
+      await chrome.notifications.create(notifId, {
+        type: 'basic',
+        iconUrl: chrome.runtime.getURL('icons/icon128.png'),
+        title: `${who} · ${t('hud.handoff')}`,
+        message: reason || t('handoff.detail'),
+      });
+    } catch {
+      notifId = '';
+    }
+  }
+
+  const entry = { waitId, runKey, tabId, timer: null, notifId };
+  handoffWatches.set(waitId, entry);
+
+  if (msg.autoDetect === false || !Number.isInteger(tabId)) return;
+
+  const expectUrl = String(msg.expectUrl || '').trim().toLowerCase();
+  const initial = await inspectTabObstacles(tabId).catch(() => ({ ok: false, restricted: false, closed: false, url: '', obstacles: [] }));
+  if (!handoffWatches.has(waitId)) return;
+  const initialUrl = initial.url || '';
+  const initialObstaclesCount = Array.isArray(initial.obstacles) ? initial.obstacles.length : 0;
+  let clearStreak = 0;
+  let checking = false;
+
+  const finishWatch = (event, payload = {}) => {
+    if (!handoffWatches.has(waitId)) return;
+    stopHandoffWatch(waitId);
+    if (event !== 'tab_closed') {
+      if (runKey) {
+        const m = extRuns.get(runKey);
+        if (m) {
+          m.state = 'running';
+          m.obstacles = [];
+        }
+        setRunState(runKey, 'running').catch(() => {});
+      }
+      if (!runKey || extState.run === runKey) {
+        extState.handoff = false;
+        extState.state = 'running';
+        extState.obstacles = [];
+      }
+      if (Number.isInteger(tabId)) {
+        syncNotchOverlay(tabId, { run: runKey, state: 'running', obstacles: [] }).catch(() => {});
+      }
+      broadcastExtState();
+    }
+    if (sock.readyState === WebSocket.OPEN) {
+      sock.send(
+        JSON.stringify({
+          type: 'handoff-wait-event',
+          waitId,
+          event,
+          run: runKey || undefined,
+          client: msg.client || undefined,
+          tabId,
+          ...payload,
+        }),
+      );
+    }
+  };
+
+  entry.timer = setInterval(async () => {
+    if (checking || !handoffWatches.has(waitId)) return;
+    checking = true;
+    try {
+      const snap = await inspectTabObstacles(tabId);
+      if (!handoffWatches.has(waitId)) return;
+      if (snap.closed) {
+        finishWatch('tab_closed', { detail: 'Watched tab was closed.' });
+        return;
+      }
+      if (snap.status && snap.status !== 'complete') {
+        clearStreak = 0;
+        return;
+      }
+      const curUrl = snap.url || '';
+      const obsCount = Array.isArray(snap.obstacles) ? snap.obstacles.length : 0;
+      if (expectUrl) {
+        if (curUrl.toLowerCase().includes(expectUrl) && obsCount === 0) {
+          finishWatch('url_matched', { url: curUrl, title: snap.title || '', detail: `Tab reached expected URL matching "${msg.expectUrl}".` });
+        }
+        return;
+      }
+      if (curUrl && initialUrl && curUrl !== initialUrl && !isAuthLikeUrl(curUrl) && obsCount === 0) {
+        finishWatch('auto_resolved', { url: curUrl, title: snap.title || '', detail: 'Tab navigated past login/obstacle screen and finished loading.' });
+        return;
+      }
+      if (!snap.restricted && initialObstaclesCount > 0 && obsCount === 0 && !isAuthLikeUrl(curUrl)) {
+        clearStreak++;
+        if (clearStreak >= 2) {
+          finishWatch('auto_resolved', { url: curUrl, title: snap.title || '', detail: 'Page obstacle cleared.' });
+        }
+      } else {
+        clearStreak = 0;
+      }
+    } catch {
+      // ignore transient inspection failures while tab navigates
+    } finally {
+      checking = false;
+    }
+  }, 2000);
 }
 
 async function handleStatusQuery(sock, msg) {

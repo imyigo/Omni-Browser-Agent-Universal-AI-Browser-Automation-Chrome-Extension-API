@@ -39,6 +39,7 @@ class McpClient {
     this.id = 0;
     this.waiters = new Map();
     this.nullWaiters = [];
+    this.notifications = [];
     this.proc.stderr.on('data', (d) => (this.stderr += d));
     this.proc.stdout.on('data', (d) => {
       this.buf += d;
@@ -48,7 +49,9 @@ class McpClient {
         this.buf = this.buf.slice(idx + 1);
         if (!line) continue;
         const msg = JSON.parse(line);
-        if (msg.id === null && this.nullWaiters.length) {
+        if (msg.id === undefined && msg.method) {
+          this.notifications.push(msg);
+        } else if (msg.id === null && this.nullWaiters.length) {
           const w = this.nullWaiters.shift();
           clearTimeout(w.timer);
           w.resolve(msg);
@@ -118,10 +121,10 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     const port = await freePort();
     const token = execFileSync('node', [MCP, 'token'], { env: { ...process.env, OMNI_PORT: String(port) } }).toString().trim();
 
-    // Start broker with short call timeout (1800ms) so pause extension can be proven deterministically.
+    // Start broker with short call timeout (1800ms) so pause & handoff extensions can be proven deterministically.
     const brokerProc = spawn('node', [MCP, 'broker'], {
       stdio: ['ignore', 'pipe', 'pipe'],
-      env: { ...process.env, OMNI_PORT: String(port), OMNI_TOKEN: token, OMNI_CALL_TIMEOUT_MS: '1800', OMNI_BROWSER_WAIT_MS: '3000' },
+      env: { ...process.env, OMNI_PORT: String(port), OMNI_TOKEN: token, OMNI_CALL_TIMEOUT_MS: '1800', OMNI_BROWSER_WAIT_MS: '3000', OMNI_HANDOFF_PROGRESS_MS: '300' },
     });
     children.push(brokerProc);
     let brokerLog = '';
@@ -134,7 +137,7 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     check('broker starts and answers /health', !!healthy?.ok, JSON.stringify(healthy));
 
     // Connect a mock Chrome extension WS client
-    const extEvents = { calls: [], acks: [], delivered: [], statusQueries: 0, welcome: null };
+    const extEvents = { calls: [], acks: [], delivered: [], statusQueries: 0, welcome: null, handoffStarts: [], handoffStops: [] };
     let holdCallMode = false;
     let heldCall = null;
     let statusQuerySilent = false;
@@ -149,6 +152,8 @@ async function waitFor(fn, timeout = 10000, step = 100) {
       if (msg.type === 'welcome') extEvents.welcome = msg;
       else if (msg.type === 'feedback-ack') extEvents.acks.push(msg);
       else if (msg.type === 'feedback-delivered') extEvents.delivered.push(msg);
+      else if (msg.type === 'handoff-wait-start') extEvents.handoffStarts.push(msg);
+      else if (msg.type === 'handoff-wait-stop') extEvents.handoffStops.push(msg);
       else if (msg.type === 'status-query') {
         extEvents.statusQueries++;
         if (!statusQuerySilent) {
@@ -199,7 +204,7 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     const unkVer = await clientA.rpc('initialize', { protocolVersion: '2099-01-01', capabilities: {}, clientInfo: { name: 'antigravity', version: '1.0' } });
     check(
       'initialize negotiates 2024-11-05, 2025-03-26, 2025-06-18 and defaults unknown',
-      unkVer.result?.protocolVersion === '2025-06-18' && /agent_status/.test(unkVer.result?.instructions || ''),
+      unkVer.result?.protocolVersion === '2025-06-18' && /agent_status/.test(unkVer.result?.instructions || '') && /wait_for_handoff/.test(unkVer.result?.instructions || ''),
       unkVer.result?.protocolVersion,
     );
     clientA.notify('notifications/initialized');
@@ -208,6 +213,7 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     const tools = listRes.result?.tools || [];
     const formInput = tools.find((t) => t.name === 'form_input');
     const agentStatusTool = tools.find((t) => t.name === 'agent_status');
+    const waitHandoffTool = tools.find((t) => t.name === 'wait_for_handoff');
     const allHaveSchemaAndAnn = tools.every(
       (t) => t.inputSchema && !t.input_schema && t.annotations && typeof t.annotations.readOnlyHint === 'boolean',
     );
@@ -216,9 +222,9 @@ async function waitFor(fn, timeout = 10000, step = 100) {
       JSON.stringify(formInput.inputSchema.properties.value.anyOf) === JSON.stringify([{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]);
     const hasDesktop = ['desktop_screenshot', 'desktop_mouse', 'desktop_type', 'desktop_key', 'desktop_windows'].every((n) => tools.some((t) => t.name === n));
     check(
-      'tools/list exposes 40 tools (35 browser + 5 desktop) with annotations and form_input anyOf schema',
-      tools.length === 40 && !!agentStatusTool && hasDesktop && allHaveSchemaAndAnn && anyOfOk,
-      `count=${tools.length} agent_status=${!!agentStatusTool} desktop=${hasDesktop} anyOf=${anyOfOk}`,
+      'tools/list exposes 41 tools (36 browser + 5 desktop) with annotations and form_input anyOf schema',
+      tools.length === 41 && !!agentStatusTool && !!waitHandoffTool && hasDesktop && allHaveSchemaAndAnn && anyOfOk,
+      `count=${tools.length} agent_status=${!!agentStatusTool} wait_for_handoff=${!!waitHandoffTool} desktop=${hasDesktop} anyOf=${anyOfOk}`,
     );
     const dw = await clientA.rpc('tools/call', { name: 'desktop_windows', arguments: { action: 'list' } });
     check('desktop_windows list runs natively via MCP', !dw.result?.isError && (dw.result?.content?.[0]?.text || '').length > 0, (dw.result?.content?.[0]?.text || '').split('\n')[0].slice(0, 80));
@@ -516,6 +522,134 @@ async function waitFor(fn, timeout = 10000, step = 100) {
       try { fs.rmSync(tmpHome, { recursive: true, force: true }); } catch {}
     }
     check('configureMcpApp roundtrip + .omni-bak backup + detectAgents sanity check', cfgOk, cfgDetail);
+
+    // 12. wait_for_handoff: live listening across handoff_done, user_feedback, auto_resolved, stop, timeout+progress, cancel, relay timeout survival, and queued feedback
+    // 12a. handoff_done wakes wait_for_handoff immediately (and does NOT duplicate feedback into next tool call)
+    const startsBefore12a = extEvents.handoffStarts.length;
+    const stopsBefore12a = extEvents.handoffStops.length;
+    const wait12a = clientA.rpc('tools/call', {
+      name: 'wait_for_handoff',
+      arguments: { reason: 'Sign in on Chrome Web Store', tabId: 42, expect_url: 'webstore/devconsole', timeout_seconds: 10 },
+    });
+    await waitFor(() => extEvents.handoffStarts.length > startsBefore12a);
+    const startMsg12a = extEvents.handoffStarts[extEvents.handoffStarts.length - 1];
+    extWs.send(JSON.stringify({ type: 'run-control', action: 'handoff_done', client: clientAId, run: 'mcp:' + clientAId, tabId: 42, text: 'Signed into Google' }));
+    const res12a = await wait12a;
+    await waitFor(() => extEvents.handoffStops.length > stopsBefore12a);
+    const txt12a = (res12a.result?.content || []).map((c) => c.text).join('\n');
+    const after12a = await clientA.rpc('tools/call', { name: 'read_page', arguments: {} });
+    const after12aTxt = (after12a.result?.content || []).map((c) => c.text).join('\n');
+    check(
+      'wait_for_handoff wakes on handoff_done, notifies extension start/stop, and avoids duplicate feedback',
+      !res12a.result?.isError &&
+        startMsg12a?.reason === 'Sign in on Chrome Web Store' &&
+        startMsg12a?.expectUrl === 'webstore/devconsole' &&
+        txt12a.includes('"status":"completed"') &&
+        txt12a.includes('"trigger":"handoff_done"') &&
+        txt12a.includes('Signed into Google') &&
+        !after12aTxt.includes('[USER FEEDBACK QUEUE'),
+      txt12a.split('\n').slice(0, 3).join(' | '),
+    );
+
+    // 12b. user-feedback wakes wait_for_handoff and delivers feedback (with feedback-delivered ack)
+    const startsBefore12b = extEvents.handoffStarts.length;
+    const delivBefore12b = extEvents.delivered.length;
+    const wait12b = clientA.rpc('tools/call', { name: 'wait_for_handoff', arguments: { reason: 'Confirm 2FA', timeout_seconds: 10 } });
+    await waitFor(() => extEvents.handoffStarts.length > startsBefore12b);
+    extWs.send(JSON.stringify({ type: 'user-feedback', id: 'fb_hw_1', text: 'I approved 2FA on phone', source: 'notch', client: clientAId, ts: Date.now() }));
+    const res12b = await wait12b;
+    await waitFor(() => extEvents.delivered.length > delivBefore12b);
+    const txt12b = (res12b.result?.content || []).map((c) => c.text).join('\n');
+    check(
+      'wait_for_handoff wakes on user-feedback and delivers queue with feedback-delivered',
+      !res12b.result?.isError && txt12b.includes('"trigger":"user_feedback"') && txt12b.includes('I approved 2FA on phone') && txt12b.includes('[USER FEEDBACK QUEUE'),
+      txt12b.split('\n').slice(0, 3).join(' | '),
+    );
+
+    // 12c. handoff-wait-event (auto_resolved / url_matched) from extension wakes wait_for_handoff
+    const startsBefore12c = extEvents.handoffStarts.length;
+    const wait12c = clientA.rpc('tools/call', { name: 'wait_for_handoff', arguments: { reason: 'Login redirect', tabId: 42, timeout_seconds: 10 } });
+    await waitFor(() => extEvents.handoffStarts.length > startsBefore12c);
+    const startMsg12c = extEvents.handoffStarts[extEvents.handoffStarts.length - 1];
+    extWs.send(
+      JSON.stringify({
+        type: 'handoff-wait-event',
+        waitId: startMsg12c.waitId,
+        event: 'url_matched',
+        run: 'mcp:' + clientAId,
+        client: clientAId,
+        tabId: 42,
+        url: 'https://chrome.google.com/webstore/devconsole/123',
+        title: 'Chrome Web Store Developer Dashboard',
+      }),
+    );
+    const res12c = await wait12c;
+    const txt12c = (res12c.result?.content || []).map((c) => c.text).join('\n');
+    check(
+      'wait_for_handoff wakes on extension auto-detect handoff-wait-event with updated URL/title',
+      !res12c.result?.isError && txt12c.includes('"trigger":"url_matched"') && txt12c.includes('webstore/devconsole/123'),
+      txt12c.split('\n').slice(0, 3).join(' | '),
+    );
+
+    // 12d. Stop aborts wait_for_handoff immediately with [STOPPED BY USER] and no lingering latch
+    const startsBefore12d = extEvents.handoffStarts.length;
+    const wait12d = clientA.rpc('tools/call', { name: 'wait_for_handoff', arguments: { reason: 'Wait for stop', timeout_seconds: 10 } });
+    await waitFor(() => extEvents.handoffStarts.length > startsBefore12d);
+    extWs.send(JSON.stringify({ type: 'run-control', action: 'stop', client: clientAId, run: 'mcp:' + clientAId }));
+    const res12d = await wait12d;
+    const after12d = await clientA.rpc('tools/call', { name: 'read_page', arguments: {} });
+    check(
+      'run-control stop aborts wait_for_handoff immediately without leaving stale stop latch',
+      res12d.result?.isError === true && /\[STOPPED BY USER\]/.test(res12d.result?.content?.[0]?.text || '') && !after12d.result?.isError,
+      res12d.result?.content?.[0]?.text,
+    );
+
+    // 12e. Timeout past OMNI_CALL_TIMEOUT_MS (1800ms) over relay succeeds cleanly with non-error timeout + notifications/progress
+    const notifBefore12e = clientA.notifications.length;
+    const res12e = await clientA.rpc(
+      'tools/call',
+      {
+        name: 'wait_for_handoff',
+        arguments: { reason: 'Long wait test', timeout_seconds: 2.2 },
+        _meta: { progressToken: 'pt-handoff-1' },
+      },
+      10000,
+    );
+    const txt12e = (res12e.result?.content || []).map((c) => c.text).join('\n');
+    const progNotifs = clientA.notifications.slice(notifBefore12e).filter((n) => n.method === 'notifications/progress' && n.params?.progressToken === 'pt-handoff-1');
+    check(
+      'wait_for_handoff survives past CALL_TIMEOUT over relay, emits notifications/progress, and returns non-error timeout',
+      !res12e.result?.isError && txt12e.includes('"status":"timeout"') && progNotifs.length >= 1,
+      `progressCount=${progNotifs.length} line=${txt12e.split('\n')[1] || ''}`,
+    );
+
+    // 12f. MCP notifications/cancelled cancels active wait_for_handoff cleanly and notifies extension
+    const startsBefore12f = extEvents.handoffStarts.length;
+    const stopsBefore12f = extEvents.handoffStops.length;
+    const cancelReqId = clientA.id + 1;
+    const wait12f = clientA.rpc('tools/call', { name: 'wait_for_handoff', arguments: { reason: 'Cancel me', timeout_seconds: 30 } });
+    await waitFor(() => extEvents.handoffStarts.length > startsBefore12f);
+    clientA.notify('notifications/cancelled', { requestId: cancelReqId, reason: 'user cancelled' });
+    const res12f = await wait12f;
+    await waitFor(() => extEvents.handoffStops.length > stopsBefore12f);
+    check(
+      'MCP notifications/cancelled cancels active wait_for_handoff and sends handoff-wait-stop',
+      res12f.result?.isError === true && /cancelled/i.test(res12f.result?.content?.[0]?.text || '') && extEvents.handoffStops.length > stopsBefore12f,
+      res12f.result?.content?.[0]?.text,
+    );
+
+    // 12g. Pre-existing queued feedback returns immediately from wait_for_handoff without blocking
+    extWs.send(JSON.stringify({ type: 'user-feedback', id: 'fb_pre_hw', text: 'Already logged in!', source: 'sidepanel', client: clientAId, ts: Date.now() }));
+    await sleep(60);
+    const tPre = Date.now();
+    const res12g = await clientA.rpc('tools/call', { name: 'wait_for_handoff', arguments: { reason: 'Pre-queued check', timeout_seconds: 15 } });
+    const preMs = Date.now() - tPre;
+    const txt12g = (res12g.result?.content || []).map((c) => c.text).join('\n');
+    check(
+      'wait_for_handoff immediately returns pre-queued user feedback without blocking',
+      !res12g.result?.isError && preMs < 1500 && txt12g.includes('"trigger":"queued_feedback"') && txt12g.includes('Already logged in!'),
+      `ms=${preMs}`,
+    );
   } finally {
     try {
       extWs?.close();

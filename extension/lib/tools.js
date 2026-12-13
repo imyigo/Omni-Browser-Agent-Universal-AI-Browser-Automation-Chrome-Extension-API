@@ -2829,11 +2829,37 @@ async function detectObstacles(tabId, ctx) {
   }
 }
 
+export async function inspectTabObstacles(tabId) {
+  if (!Number.isInteger(tabId)) return { ok: false, restricted: false, closed: false, obstacles: [] };
+  if (sessions.get(tabId)?.dialog) {
+    return { ok: true, restricted: false, closed: false, obstacles: [{ kind: 'dialog', detail: 'JavaScript dialog open' }] };
+  }
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return { ok: false, restricted: false, closed: true, obstacles: [] };
+  const base = { url: tab.url || '', title: tab.title || '', status: tab.status || '' };
+  if (RESTRICTED.test(tab.url || '')) return { ok: false, restricted: true, closed: false, ...base, obstacles: [] };
+  try {
+    const frames = await inPage(tabId, pageDetectObstacles, [], 'ISOLATED', 'all');
+    const seen = new Set();
+    const obstacles = [];
+    for (const f of frames || []) {
+      for (const ob of f.result?.obstacles || []) {
+        if (seen.has(ob.kind)) continue;
+        seen.add(ob.kind);
+        obstacles.push(ob);
+      }
+    }
+    return { ok: true, restricted: false, closed: false, ...base, obstacles };
+  } catch {
+    return { ok: false, restricted: true, closed: false, ...base, obstacles: [] };
+  }
+}
+
 function formatHandoffBanner(obstacles) {
   if (!obstacles || !obstacles.length) return '';
   const kinds = obstacles.map((o) => o.kind).join('|');
   const details = obstacles.map((o) => o.detail).join('; ');
-  return `⚠️ HUMAN HANDOFF DETECTED (${kinds}): ${details}. Ask the user to complete it in the tab; do NOT attempt to solve CAPTCHAs or enter credentials/OTPs.`;
+  return `⚠️ HUMAN HANDOFF DETECTED (${kinds}): ${details}. Do NOT attempt to solve CAPTCHAs or enter credentials/OTPs. Tell the user what to complete in Chrome, then call wait_for_handoff so this session stays alive and resumes automatically.`;
 }
 
 async function checkRouteNote(tabId, beforeUrl) {
