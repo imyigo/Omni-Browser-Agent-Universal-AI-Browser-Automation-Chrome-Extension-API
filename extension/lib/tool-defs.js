@@ -455,6 +455,21 @@ export const TOOL_DEFS = [
     },
   },
   {
+    name: 'update_user',
+    risk: 'read',
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    description:
+      'Send a short live progress message to the user while you work (like a chat update): it appears instantly in the Omni side panel and on the working tab. Use it before and after meaningful steps, e.g. "Opening the cart to check the total" or "Found 3 matching flights; the cheapest is 1.240 TL". One or two sentences, in the user\'s language. Returns any feedback the user queued.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        message: { type: 'string', description: 'What you are doing now, what you just found, or what you will do next.' },
+        tabId: { type: 'integer', description: 'Tab to show it on (default: your working tab).' },
+      },
+      required: ['message'],
+    },
+  },
+  {
     name: 'javascript',
     risk: 'danger',
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },

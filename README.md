@@ -142,7 +142,12 @@ Endpoints: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST /c
 - Environment: `OMNI_PORT` (17333), `OMNI_HOST`, `OMNI_TOKEN`, `OMNI_CALL_TIMEOUT_MS`.
 
 ## Tools
-`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait` — plus `browsers_list` and `browser_select` over MCP.
+`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait`, `update_user` — plus `browsers_list` and `browser_select` over MCP.
+
+### Screen watch and live updates
+- **Screen watch:** you can keep scrolling, clicking and typing in the agent's tab. Before every step Omni checks what changed since the agent's previous step and tells the agent (`[SCREEN WATCH]`: what you did, the new scroll position, URL changes, and what its previous step was), so it re-checks instead of acting on an outdated view. Typed characters are never recorded, only that typing happened.
+- **No clicks on outdated screenshots:** a click/hover/drag by coordinate whose screenshot no longer matches the scroll position is refused (`[STALE COORDINATES]`) and a fresh screenshot is returned, so the agent picks the target again instead of hitting the wrong element.
+- **Live updates:** MCP clients (Antigravity, Cursor, Claude Code…) are told to narrate each step in their chat, and `update_user(message)` shows the agent's progress messages instantly in the side panel and on the working tab.
 
 `read_page` and `find` give every element a stable ref (e.g. `e12`); clicks and typing use refs and are **real (trusted) mouse and keyboard events** via `chrome.debugger`. While the agent works on a tab Chrome shows its "is debugging this browser" bar; the agent detaches after 2 minutes idle.
 

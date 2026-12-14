@@ -676,6 +676,7 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   tabRefs.delete(tabId);
   lastShot.delete(tabId);
   lastPointer.delete(tabId);
+  watchMarks.delete(tabId);
   await loadRuns();
   for (const [key, r] of runs) {
     if (r.tabId !== tabId || r.groupId == null) continue;
@@ -1893,7 +1894,7 @@ function pageText(maxChars) {
 }
 
 function pageViewport() {
-  return { w: innerWidth, h: innerHeight };
+  return { w: innerWidth, h: innerHeight, sx: Math.round(scrollX), sy: Math.round(scrollY), url: location.href };
 }
 
 function pageScrollPos(x, y, ref) {
@@ -2739,7 +2740,7 @@ async function captureTab(tab) {
   let css = null;
   try {
     const v = await Promise.race([inPage(tab.id, pageViewport), sleep(800).then(() => null)]);
-    if (v) css = { w: v.w, h: v.h };
+    if (v) css = { w: v.w, h: v.h, sx: v.sx, sy: v.sy, url: v.url };
   } catch {}
   const blob = await (await fetch(dataUrl)).blob();
   const bmp = await createImageBitmap(blob);
@@ -2755,7 +2756,8 @@ async function captureTab(tab) {
   for (let i = 0; i < buf.length; i += 0x8000) bin += String.fromCharCode.apply(null, buf.subarray(i, i + 0x8000));
   const cssW = css ? css.w : bmp.width;
   const cssH = css ? css.h : bmp.height;
-  lastShot.set(tab.id, { imgW: w, imgH: h, cssW, cssH });
+  // Remember what the model saw (scroll position + URL) so later coordinate actions can be checked against it.
+  lastShot.set(tab.id, { imgW: w, imgH: h, cssW, cssH, sx: css?.sx ?? null, sy: css?.sy ?? null, url: css?.url || tab.url || '', at: Date.now() });
   return { data: btoa(bin), w, h };
 }
 
@@ -4002,6 +4004,204 @@ const impl = {
   },
 };
 
+impl.update_user = async (input, ctx) => {
+  const message = String(input.message || '').trim();
+  if (!message) throw new Error('message is required.');
+  const tab = await resolveTab(input, ctx).catch(() => null);
+  if (tab && !RESTRICTED.test(tab.url || '')) await showCursor(tab.id, 'pulse', 0, 0, { action: `💬 ${message.slice(0, 140)}` });
+  return text('Shown to the user in Chrome. Keep going; also say it in your own chat reply.');
+};
+
+// ---------------------------------------------------------------- screen watch
+// Between two tool calls the user (or the page) may scroll, click, type or navigate. The agent only
+// knows what it saw in its last screenshot / read_page, so every tab tool first checks what changed
+// since the agent's previous step, reports it, and refuses coordinate actions whose screenshot no
+// longer matches the screen (instead of clicking the wrong thing).
+
+const watchMarks = new Map(); // tabId -> { at, url, sx, sy, vw, vh, lastAction }
+const WATCH_TOOLS = new Set([
+  'read_page', 'find', 'get_page_text', 'screenshot', 'click', 'type', 'key', 'form_input', 'scroll',
+  'hover', 'drag', 'dismiss_popups', 'upload_file', 'javascript', 'navigate', 'update_user',
+]);
+const COORD_TOOLS = new Set(['click', 'hover', 'drag']);
+
+// Runs in the page (ISOLATED world). Installs listeners once and returns/clears what the user did.
+function pageWatch(op) {
+  let w = window.__omniWatch;
+  if (!w) {
+    w = window.__omniWatch = { ev: [], ignoreUntil: 0 };
+    const push = (e) => {
+      if (e.t < w.ignoreUntil) return;
+      w.ev.push(e);
+      if (w.ev.length > 80) w.ev.shift();
+    };
+    const label = (el) => {
+      try {
+        const n = el?.closest?.('a,button,input,select,textarea,[role],label,[aria-label]') || el;
+        if (!n || n.nodeType !== 1) return '';
+        const s = n.getAttribute('aria-label') || n.getAttribute('placeholder') || n.getAttribute('title') || (n.tagName === 'INPUT' ? n.name || n.type : n.innerText) || n.tagName.toLowerCase();
+        return String(s).replace(/\s+/g, ' ').trim().slice(0, 40);
+      } catch {
+        return '';
+      }
+    };
+    const editable = (el) => !!el && (el.isContentEditable || /^(INPUT|TEXTAREA|SELECT)$/.test(el.tagName || ''));
+    const o = { capture: true, passive: true };
+    addEventListener('wheel', (e) => e.isTrusted && push({ t: Date.now(), k: 'wheel', dx: e.deltaX, dy: e.deltaY }), o);
+    addEventListener('touchmove', (e) => e.isTrusted && push({ t: Date.now(), k: 'touch' }), o);
+    addEventListener('pointerdown', (e) => e.isTrusted && push({ t: Date.now(), k: 'click', l: label(e.target) }), o);
+    addEventListener('keydown', (e) => {
+      if (!e.isTrusted) return;
+      const ed = editable(e.target);
+      // Never record what was typed, only that typing happened (and where).
+      push({ t: Date.now(), k: 'key', key: ed && e.key.length === 1 ? 'text' : e.key, l: ed ? label(e.target) : '' });
+    }, o);
+  }
+  const d = document.scrollingElement || document.documentElement;
+  const out = { sx: Math.round(scrollX), sy: Math.round(scrollY), sh: d.scrollHeight, vw: innerWidth, vh: innerHeight, url: location.href, ev: [] };
+  if (op === 'drain') out.ev = w.ev.splice(0);
+  else if (op === 'reset') {
+    w.ev.length = 0;
+    // Swallow late events from the agent's own input that are still being delivered.
+    w.ignoreUntil = Date.now() + 250;
+  }
+  return out;
+}
+
+function watchProbe(tabId, op) {
+  return Promise.race([inPage(tabId, pageWatch, [op]).catch(() => null), sleep(700).then(() => null)]);
+}
+
+function describeUserEvents(ev) {
+  const parts = [];
+  let dy = 0;
+  let dx = 0;
+  let touch = false;
+  const clicks = [];
+  const typedIn = new Set();
+  let typed = false;
+  const keys = [];
+  for (const e of ev) {
+    if (e.k === 'wheel') {
+      dy += e.dy || 0;
+      dx += e.dx || 0;
+    } else if (e.k === 'touch') touch = true;
+    else if (e.k === 'click') clicks.push(e.l ? `"${e.l}"` : 'the page');
+    else if (e.k === 'key') {
+      if (e.key === 'text') {
+        typed = true;
+        if (e.l) typedIn.add(`"${e.l}"`);
+      } else if (!['Shift', 'Control', 'Alt', 'Meta', 'CapsLock'].includes(e.key)) keys.push(e.key);
+    }
+  }
+  if (Math.abs(dy) >= 20) parts.push(`scrolled ${dy > 0 ? 'down' : 'up'} with the mouse wheel`);
+  if (Math.abs(dx) >= 20) parts.push(`scrolled ${dx > 0 ? 'right' : 'left'}`);
+  if (touch) parts.push('scrolled/swiped by touch');
+  if (clicks.length) parts.push(`clicked ${[...new Set(clicks)].slice(0, 4).join(', ')}`);
+  if (typed) parts.push(`typed text${typedIn.size ? ` into ${[...typedIn].slice(0, 3).join(', ')}` : ''}`);
+  if (keys.length) parts.push(`pressed ${[...new Set(keys)].slice(0, 6).join(', ')}`);
+  return parts;
+}
+
+function summarizeAction(name, input, result) {
+  const first = (result?.content || []).find((c) => c.type === 'text')?.text || '';
+  const line = first.split('\n').find((l) => l.trim() && !l.startsWith('[SCREEN WATCH]')) || '';
+  return `${name}${result?.isError ? ' (failed)' : ''}: ${line.trim().slice(0, 140)}`;
+}
+
+function inputCoords(input) {
+  return [input.coordinate, input.from_coordinate, input.to_coordinate].filter((c) => Array.isArray(c) && c.length >= 2);
+}
+
+async function watchBefore(name, input, ctx) {
+  const tab = await resolveTab(input, ctx).catch(() => null);
+  if (!tab || !/^https?:|^file:/i.test(tab.url || '') || RESTRICTED.test(tab.url || '')) return null;
+  const cur = await watchProbe(tab.id, 'drain');
+  const out = { tabId: tab.id, note: '' };
+  if (!cur) return out;
+  const mark = watchMarks.get(tab.id);
+  const userParts = describeUserEvents(cur.ev || []);
+  if (mark) {
+    const changes = [];
+    const dY = cur.sy - mark.sy;
+    const dX = cur.sx - mark.sx;
+    const minShift = userParts.length ? 3 : 40; // ignore tiny self-shifts of the page when the user did nothing
+    if (Math.abs(dY) > minShift) changes.push(`the page is now scrolled ${dY > 0 ? 'down' : 'up'} by ${Math.abs(dY)}px (scrollY ${mark.sy} → ${cur.sy})`);
+    if (Math.abs(dX) > minShift) changes.push(`horizontal scroll moved by ${dX}px`);
+    if (mark.url && cur.url !== mark.url) changes.push(`the URL changed: ${mark.url} → ${cur.url}`);
+    if (mark.vw && (mark.vw !== cur.vw || mark.vh !== cur.vh)) changes.push(`the window was resized (${mark.vw}x${mark.vh} → ${cur.vw}x${cur.vh})`);
+    if (userParts.length || changes.length) {
+      const who = userParts.length ? `the user ${userParts.join('; ')}` : 'the screen changed (no user input was captured, so the page itself or the user did it)';
+      const secs = Math.max(1, Math.round((Date.now() - mark.at) / 1000));
+      out.note =
+        `[SCREEN WATCH] Since your previous step on this tab (${secs}s ago) ${who}` +
+        `${changes.length ? `; ${changes.join('; ')}` : ''}.` +
+        `${mark.lastAction ? ` Your previous step was → ${mark.lastAction}.` : ''}` +
+        ' What you saw before (screenshot, coordinates, page text) may no longer match the screen, and your previous step may have been undone or made irrelevant — re-check with screenshot or read_page before relying on it.' +
+        (userParts.length ? ' The user is interacting with this tab: briefly tell them what you noticed in your chat.' : '');
+    }
+  }
+  if (COORD_TOOLS.has(name) && inputCoords(input).length && !input.ref && !input.from_ref) {
+    const shot = lastShot.get(tab.id);
+    if (shot && shot.sy != null) {
+      const dY = cur.sy - shot.sy;
+      const dX = cur.sx - shot.sx;
+      const urlChanged = shot.url && cur.url !== shot.url;
+      const resized = shot.cssW && Math.abs(shot.cssW - cur.vw) > 2;
+      if (Math.abs(dY) > 8 || Math.abs(dX) > 8 || urlChanged || resized) {
+        const why = urlChanged
+          ? `the page changed (${shot.url} → ${cur.url})`
+          : resized
+            ? 'the window was resized'
+            : `the page has scrolled ${dY > 0 ? 'down' : 'up'} by ${Math.abs(dY) || Math.abs(dX)}px since that screenshot (scrollY ${shot.sy} → ${cur.sy})${userParts.length ? ' — the user scrolled it' : ''}`;
+        const content = [
+          {
+            type: 'text',
+            text:
+              `[STALE COORDINATES] ${name} was NOT performed: coordinate ${JSON.stringify(inputCoords(input)[0])} came from a screenshot taken ${Math.round((Date.now() - (shot.at || Date.now())) / 1000)}s ago, but ${why}, so it would hit a different element. ` +
+              'A fresh screenshot is attached: pick the target again from it (or use a ref from read_page/find, which follows scrolling).',
+          },
+        ];
+        try {
+          const fresh = await captureTab(tab);
+          content.push({ type: 'image', mediaType: 'image/jpeg', data: fresh.data });
+          content.push({ type: 'text', text: `Fresh screenshot of tab ${tab.id} (${tab.url}), ${fresh.w}x${fresh.h}px.` });
+        } catch {}
+        if (out.note) content.unshift({ type: 'text', text: out.note });
+        out.block = { content, isError: true };
+        out.blocked = true;
+      }
+    }
+  }
+  return out;
+}
+
+async function watchAfter(tabId, name, input, result) {
+  if (name === 'scroll' && !result?.isError && lastShot.has(tabId)) {
+    const t0 = (result.content || []).find((c) => c.type === 'text');
+    if (t0) t0.text += ' Coordinates from earlier screenshots are no longer valid; take a new screenshot before clicking by coordinate.';
+  }
+  // Let smooth scrolling / layout shifts caused by our own step finish before taking the baseline.
+  let prev = await watchProbe(tabId, 'peek');
+  for (let i = 0; prev && i < 5; i++) {
+    await sleep(110);
+    const nxt = await watchProbe(tabId, 'peek');
+    if (!nxt || (nxt.sy === prev.sy && nxt.sx === prev.sx && nxt.url === prev.url)) break;
+    prev = nxt;
+  }
+  const cur = await watchProbe(tabId, 'reset');
+  if (!cur) return;
+  watchMarks.set(tabId, {
+    at: Date.now(),
+    url: cur.url,
+    sx: cur.sx,
+    sy: cur.sy,
+    vw: cur.vw,
+    vh: cur.vh,
+    lastAction: name === 'update_user' ? watchMarks.get(tabId)?.lastAction || '' : summarizeAction(name, input, result),
+  });
+}
+
 export async function executeTool(name, input = {}, ctx = {}) {
   const fn = impl[name];
   if (!fn) return fail(`Unknown tool "${name}".`);
@@ -4015,7 +4215,23 @@ export async function executeTool(name, input = {}, ctx = {}) {
         syncOverlay(ctx.run, r, 'state').catch(() => {});
       }
     }
-    return await fn(input || {}, ctx);
+    const watch = WATCH_TOOLS.has(name) ? await watchBefore(name, input || {}, ctx).catch(() => null) : null;
+    if (watch?.block) {
+      await watchAfter(watch.tabId, name, input || {}, watch.block).catch(() => {});
+      return watch.block;
+    }
+    let res;
+    try {
+      res = await fn(input || {}, ctx);
+    } catch (e) {
+      if (watch?.tabId) watchAfter(watch.tabId, name, input || {}, fail(e?.message || e)).catch(() => {});
+      throw e;
+    }
+    if (watch?.tabId) {
+      await watchAfter(watch.tabId, name, input || {}, res).catch(() => {});
+      if (watch.note && res && Array.isArray(res.content)) res.content.unshift({ type: 'text', text: watch.note });
+    }
+    return res;
   } catch (e) {
     let msg = e && e.message ? e.message : String(e);
     if (/Cannot access|cannot be scripted|chrome:\/\//i.test(msg)) msg += ' (This page is protected from extensions.)';

@@ -666,7 +666,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('MCP initialize', init.result?.serverInfo?.name === 'omni-browser-agent');
   mcp.stdin.write(JSON.stringify({ jsonrpc: '2.0', method: 'notifications/initialized' }) + '\n');
   const list = await rpc('tools/list', {});
-  check('MCP tools/list', list.result?.tools?.length === 35, `${list.result?.tools?.length} tools`);
+  check('MCP tools/list', list.result?.tools?.length === 42, `${list.result?.tools?.length} tools`);
   const connected = await waitFor(async () => {
     const r = await rpc('tools/call', { name: 'browsers_list', arguments: {} });
     return /E2E Chrome/.test(r.result.content[0].text) && r;

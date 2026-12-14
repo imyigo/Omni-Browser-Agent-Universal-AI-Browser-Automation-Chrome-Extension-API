@@ -126,9 +126,14 @@ Uç noktalar: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST
 - Başka bir bilgisayardaki tarayıcı için SSH tüneli öner: `ssh -L 17333:127.0.0.1:17333 sunucu`. Zorunluysa `OMNI_HOST=0.0.0.0` ile açabilirsin; bu durumda tek koruma token olur.
 
 ## Araçlar
-`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait`. MCP tarafında bunlara ek olarak `browsers_list` ve `browser_select` var.
+`read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `navigate`, `tabs_list`, `tabs_create`, `tabs_switch`, `tabs_close`, `javascript`, `read_console`, `wait`, `update_user`. MCP tarafında bunlara ek olarak `browsers_list` ve `browser_select` var.
 
 `read_page` ve `find` her öğeye kalıcı bir ref atar (ör. `e12`). Tıklama ve yazma bu ref'lerle yapılır ve `chrome.debugger` üzerinden **gerçek (trusted) fare ve klavye olayları** üretir. Ajan bir sekmede çalışırken Chrome üstte "hata ayıklanıyor" çubuğunu gösterir; 2 dakika işlem olmazsa ajan sekmeden ayrılır.
+
+### Ekran izleme ve canlı bilgi
+- **Ekran izleme:** ajanın sekmesinde siz de kaydırabilir, tıklayabilir, yazabilirsiniz. Omni her adımdan önce ajanın önceki adımından bu yana neyin değiştiğine bakar ve ajana bildirir (`[SCREEN WATCH]`: ne yaptığınız, yeni kaydırma konumu, URL değişikliği ve ajanın önceki adımı). Böylece ajan eski görüntüye göre davranmak yerine yeniden kontrol eder. Yazılan karakterler asla kaydedilmez, sadece yazıldığı bilgisi tutulur.
+- **Eski ekran görüntüsüne tıklama yok:** ekran görüntüsü artık kaydırma konumuyla uyuşmayan koordinatlı tıklama/hover/sürükleme reddedilir (`[STALE COORDINATES]`) ve yeni bir ekran görüntüsü döner; ajan yanlış öğeye basmak yerine hedefi yeniden seçer.
+- **Canlı bilgi:** MCP istemcilerinden (Antigravity, Cursor, Claude Code…) her adımı sohbette kısaca anlatmaları istenir; `update_user(message)` ajanın ilerleme mesajlarını yan panelde ve çalışılan sekmede anında gösterir.
 
 ## Mağaza ve paketleme
 - Mağaza metinleri, izin gerekçeleri ve veri beyanı: [STORE.md](STORE.md)

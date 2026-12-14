@@ -222,8 +222,8 @@ async function waitFor(fn, timeout = 10000, step = 100) {
       JSON.stringify(formInput.inputSchema.properties.value.anyOf) === JSON.stringify([{ type: 'string' }, { type: 'number' }, { type: 'boolean' }]);
     const hasDesktop = ['desktop_screenshot', 'desktop_mouse', 'desktop_type', 'desktop_key', 'desktop_windows'].every((n) => tools.some((t) => t.name === n));
     check(
-      'tools/list exposes 41 tools (36 browser + 5 desktop) with annotations and form_input anyOf schema',
-      tools.length === 41 && !!agentStatusTool && !!waitHandoffTool && hasDesktop && allHaveSchemaAndAnn && anyOfOk,
+      'tools/list exposes 42 tools (37 browser + 5 desktop) with annotations and form_input anyOf schema',
+      tools.length === 42 && !!agentStatusTool && !!waitHandoffTool && hasDesktop && allHaveSchemaAndAnn && anyOfOk,
       `count=${tools.length} agent_status=${!!agentStatusTool} wait_for_handoff=${!!waitHandoffTool} desktop=${hasDesktop} anyOf=${anyOfOk}`,
     );
     const dw = await clientA.rpc('tools/call', { name: 'desktop_windows', arguments: { action: 'list' } });

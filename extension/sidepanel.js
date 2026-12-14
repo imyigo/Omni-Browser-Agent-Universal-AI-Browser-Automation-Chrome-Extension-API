@@ -77,6 +77,7 @@ function toolLabel(call) {
     case 'read_network': return [t('tool.read_network'), i.pattern || ''];
     case 'upload_file': return [t('tool.upload_file'), i.ref || ''];
     case 'notify': return [t('tool.notify'), short(i.title || i.message || '', 30)];
+    case 'update_user': return [t('tool.update_user'), short(i.message || '', 60)];
     case 'javascript': return [t('tool.javascript'), short(i.code, 36)];
     case 'read_console': return [t('tool.read_console'), ''];
     case 'wait': return [t('tool.wait'), `${i.seconds}s`];
@@ -309,10 +310,18 @@ function renderExtDock() {
   }
 
   const list = el('div', 'ext-dock-steps');
-  for (const s of extState.steps.slice(-10).reverse()) {
+  for (const s of extState.steps.slice(-12).reverse()) {
+    if (s.call?.name === 'update_user') {
+      // Live narration from the agent: shown as a chat bubble, not as a tool step.
+      const say = el('div', 'ext-say');
+      say.innerHTML = `<span class="ext-say-from">${escapeHtml(clientLabel)}</span><span class="ext-say-txt">${escapeHtml(String(s.call.input?.message || ''))}</span>`;
+      list.appendChild(say);
+      continue;
+    }
     const [verb, sub] = toolLabel(s.call);
-    const row = el('div', 'ext-step');
-    row.innerHTML = `<span>${s.ok === undefined ? '⏳' : s.ok ? '✓' : '✗'}</span><b>${escapeHtml(verb)}</b><span>${escapeHtml(sub || '')}</span>${s.ms != null ? `<span class="ms">${s.ms}ms</span>` : ''}`;
+    const row = el('div', 'ext-step' + (s.watch ? ' watch ' + s.watch : ''));
+    const watchTag = s.watch ? `<span class="ext-watch">${escapeHtml(s.watch === 'stale' ? t('ext.watchStale') : t('ext.watchChanged'))}</span>` : '';
+    row.innerHTML = `<span>${s.ok === undefined ? '⏳' : s.ok ? '✓' : s.watch === 'stale' ? '↻' : '✗'}</span><b>${escapeHtml(verb)}</b><span>${escapeHtml(sub || '')}</span>${watchTag}${s.ms != null ? `<span class="ms">${s.ms}ms</span>` : ''}`;
     list.appendChild(row);
   }
   dock.appendChild(list);

@@ -1375,6 +1375,10 @@ async function handleCall(sock, msg) {
     if (hit) {
       hit.ok = !result.isError;
       hit.ms = entry.ms;
+      // Screen-watch findings (user scrolled/clicked, stale screenshot) are shown on the step in the panel.
+      const resText = (result?.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
+      if (/\[STALE COORDINATES\]/.test(resText)) hit.watch = 'stale';
+      else if (/\[SCREEN WATCH\]/.test(resText)) hit.watch = 'changed';
     }
     const detectedObs = detectObstaclesFromResult(result);
     if (detectedObs) {

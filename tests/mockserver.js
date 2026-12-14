@@ -278,8 +278,15 @@ const refOf = (text, re) => {
   return m && m[1];
 };
 
+const LONG_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Long Page</title>
+<style>body{margin:0;font:16px sans-serif} .row{height:120px;display:flex;align-items:center;padding-left:20px;border-bottom:1px solid #ddd}
+button{width:300px;height:80px}</style></head><body>
+${Array.from({ length: 40 }, (_, i) => `<div class="row"><button id="b${i}" onclick="document.title='clicked ${i}'">Button ${i}</button></div>`).join('')}
+</body></html>`;
+
 const ROUTES_18999 = {
   '/page': PAGE,
+  '/long': LONG_PAGE,
   '/iframes': IFRAMES_PAGE,
   '/iframe-same': IFRAME_SAME,
   '/iframe-nested-inner': IFRAME_NESTED_INNER,
