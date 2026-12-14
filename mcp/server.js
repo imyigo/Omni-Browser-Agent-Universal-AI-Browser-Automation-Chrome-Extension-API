@@ -35,7 +35,7 @@ const { upgradeWebSocket } = require('./ws-server');
 const { detectAgents, runLocalAgent, loginCommand, launchLogin, configureMcpApp } = require('./local-agents');
 const { DESKTOP_TOOL_DEFS, executeDesktopTool } = require('./desktop');
 
-const VERSION = '1.2.0';
+const VERSION = '1.3.0';
 const PORT = Number(process.env.OMNI_PORT || 17333);
 const HOST = process.env.OMNI_HOST || '127.0.0.1';
 const CONFIG_DIR = path.join(os.homedir(), '.omni-browser-agent');
