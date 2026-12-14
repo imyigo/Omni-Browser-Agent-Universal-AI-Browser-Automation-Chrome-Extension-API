@@ -133,6 +133,7 @@ Uç noktalar: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST
 ### Ekran izleme ve canlı bilgi
 - **Ekran izleme:** ajanın sekmesinde siz de kaydırabilir, tıklayabilir, yazabilirsiniz. Omni her adımdan önce ajanın önceki adımından bu yana neyin değiştiğine bakar ve ajana bildirir (`[SCREEN WATCH]`: ne yaptığınız, yeni kaydırma konumu, URL değişikliği ve ajanın önceki adımı). Böylece ajan eski görüntüye göre davranmak yerine yeniden kontrol eder. Yazılan karakterler asla kaydedilmez, sadece yazıldığı bilgisi tutulur.
 - **Eski ekran görüntüsüne tıklama yok:** ekran görüntüsü artık kaydırma konumuyla uyuşmayan koordinatlı tıklama/hover/sürükleme reddedilir (`[STALE COORDINATES]`) ve yeni bir ekran görüntüsü döner; ajan yanlış öğeye basmak yerine hedefi yeniden seçer.
+- **Her sonucu görür:** her tıklama, yazma, tuş, kaydırma ve sayfa açmadan sonra sonuca otomatik bir ekran görüntüsü eklenir (Ayarlar → *Her tıklama, yazma ve kaydırmadan sonra ajana ekran görüntüsü gönder*). Bir işlem sayfada hiçbir şeyi değiştirmediyse ajana `[NO VISIBLE CHANGE]`; pencere açıldıysa, yeni sekme açıldıysa veya URL/başlık değiştiyse `[PAGE CHANGE]` bildirilir.
 - **Canlı bilgi:** MCP istemcilerinden (Antigravity, Cursor, Claude Code…) her adımı sohbette kısaca anlatmaları istenir; `update_user(message)` ajanın ilerleme mesajlarını yan panelde ve çalışılan sekmede anında gösterir.
 
 ## Mağaza ve paketleme

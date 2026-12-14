@@ -97,10 +97,23 @@ const check = (name, ok, detail = '') => {
     r = await tool('click', { coordinate: [150, 60] });
     const title2 = await evalIn(page, 'document.title');
     check('click after fresh screenshot works', !r.isError && /^clicked \d+$/.test(title2), `${txt(r)} | ${title2}`);
+    check('click reports what changed', /\[PAGE CHANGE\].*title is now "clicked/.test(txt(r)), txt(r));
+    check('click result carries an automatic screenshot', r.content?.some((c) => c.type === 'image'));
+    await tool('click', { coordinate: [900, 60] }); // empty area (may move focus to <body>)
+    r = await tool('click', { coordinate: [900, 60] });
+    check('click on empty area is flagged as no visible change', /\[NO VISIBLE CHANGE\]/.test(txt(r)), txt(r));
 
     // Agent's own scroll also invalidates coordinates, without blaming the user.
     r = await tool('scroll', { direction: 'down', amount: 3 });
     check('scroll result warns that old coordinates are invalid', /no longer valid/.test(txt(r)), txt(r));
+    check('scroll result carries an automatic screenshot', r.content?.some((c) => c.type === 'image'));
+    // Use the pre-scroll coordinates from a manual screenshot taken before scrolling again.
+    await tool('screenshot');
+    await tool('scroll', { direction: 'down', amount: 2 });
+    await evalIn(panel, `chrome.storage.local.get('settings').then(({settings})=>chrome.storage.local.set({settings:{...(settings||{}),autoScreenshot:false}}))`);
+    await sleep(4200); // settings are cached for 4s
+    r = await tool('scroll', { direction: 'down', amount: 2 });
+    check('auto screenshot can be turned off', !r.content?.some((c) => c.type === 'image'), txt(r));
     r = await tool('click', { coordinate: [150, 60] });
     check('click after own scroll is refused as stale', r.isError && /\[STALE COORDINATES\]/.test(txt(r)) && !/the user scrolled/.test(txt(r)), txt(r));
 

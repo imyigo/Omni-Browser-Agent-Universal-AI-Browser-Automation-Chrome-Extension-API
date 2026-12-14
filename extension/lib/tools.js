@@ -4026,7 +4026,7 @@ const WATCH_TOOLS = new Set([
 const COORD_TOOLS = new Set(['click', 'hover', 'drag']);
 
 // Runs in the page (ISOLATED world). Installs listeners once and returns/clears what the user did.
-function pageWatch(op) {
+function pageWatch(op, withSig) {
   let w = window.__omniWatch;
   if (!w) {
     w = window.__omniWatch = { ev: [], ignoreUntil: 0 };
@@ -4059,6 +4059,25 @@ function pageWatch(op) {
   }
   const d = document.scrollingElement || document.documentElement;
   const out = { sx: Math.round(scrollX), sy: Math.round(scrollY), sh: d.scrollHeight, vw: innerWidth, vh: innerHeight, url: location.href, ev: [] };
+  if (withSig) {
+    // Cheap fingerprint of what is on screen, used to tell whether an action changed anything.
+    const body = document.body;
+    const txt = body ? body.innerText.slice(0, 30000) : '';
+    let h = 0;
+    for (let i = 0; i < txt.length; i++) h = (h * 31 + txt.charCodeAt(i)) | 0;
+    const vis = (el) => {
+      const r = el.getBoundingClientRect();
+      const cs = getComputedStyle(el);
+      return r.width > 40 && r.height > 30 && cs.visibility !== 'hidden' && cs.display !== 'none' && +cs.opacity > 0.05;
+    };
+    const dialogs = [...document.querySelectorAll('dialog[open],[role=dialog],[role=alertdialog],[aria-modal=true]')]
+      .filter(vis)
+      .slice(0, 5)
+      .map((el) => (el.getAttribute('aria-label') || el.querySelector('h1,h2,h3,[role=heading]')?.innerText || el.innerText || 'dialog').replace(/\s+/g, ' ').trim().slice(0, 50));
+    const a = document.activeElement;
+    const fv = a && a !== body ? `${a.tagName}|${a.getAttribute('aria-label') || a.name || a.id || ''}|${String(a.value ?? a.innerText ?? '').length}` : '';
+    out.sig = { title: document.title, n: document.getElementsByTagName('*').length, tl: txt.length, h, dialogs, focus: fv };
+  }
   if (op === 'drain') out.ev = w.ev.splice(0);
   else if (op === 'reset') {
     w.ev.length = 0;
@@ -4068,8 +4087,57 @@ function pageWatch(op) {
   return out;
 }
 
-function watchProbe(tabId, op) {
-  return Promise.race([inPage(tabId, pageWatch, [op]).catch(() => null), sleep(700).then(() => null)]);
+function watchProbe(tabId, op, withSig = false) {
+  return Promise.race([inPage(tabId, pageWatch, [op, withSig]).catch(() => null), sleep(900).then(() => null)]);
+}
+
+// Tabs opened by a page (target=_blank, window.open) during an agent step.
+const openedBy = new Map(); // openerTabId -> [{ id, at }]
+chrome.tabs.onCreated.addListener((tab) => {
+  if (!Number.isInteger(tab.openerTabId)) return;
+  const list = openedBy.get(tab.openerTabId) || [];
+  list.push({ id: tab.id, at: Date.now(), url: tab.pendingUrl || tab.url || '' });
+  openedBy.set(tab.openerTabId, list.slice(-10));
+});
+
+const EFFECT_TOOLS = new Set(['click', 'type', 'key', 'form_input', 'drag', 'hover', 'dismiss_popups']);
+const AUTO_SHOT_TOOLS = new Set(['click', 'type', 'key', 'form_input', 'scroll', 'drag', 'navigate', 'dismiss_popups']);
+let autoShotPref = { at: 0, on: true };
+async function autoShotEnabled() {
+  if (Date.now() - autoShotPref.at > 4000) {
+    const { settings } = await chrome.storage.local.get('settings').catch(() => ({}));
+    autoShotPref = { at: Date.now(), on: settings?.autoScreenshot !== false };
+  }
+  return autoShotPref.on;
+}
+
+function describeEffect(name, input, before, after, newTabs) {
+  const b = before.sig;
+  const a = after.sig;
+  if (!b || !a) return '';
+  const what = [];
+  if (after.url !== before.url) what.push(`URL changed to ${after.url}`);
+  if (a.title !== b.title) what.push(`title is now "${a.title.slice(0, 60)}"`);
+  const appeared = a.dialogs.filter((d) => !b.dialogs.includes(d));
+  const closed = b.dialogs.filter((d) => !a.dialogs.includes(d));
+  if (appeared.length) what.push(`a dialog/popup appeared: ${appeared.map((d) => `"${d}"`).join(', ')}`);
+  if (closed.length) what.push(`dialog closed: ${closed.map((d) => `"${d}"`).join(', ')}`);
+  if (newTabs.length) what.push(`it opened ${newTabs.length} new tab(s): ${newTabs.map((t) => `#${t.id} ${t.url}`.trim()).join(', ')} (use tabs_switch to work there)`);
+  const scrolled = Math.abs(after.sy - before.sy) > 8;
+  if (scrolled) what.push(`page scrolled by ${after.sy - before.sy}px`);
+  const contentChanged = a.h !== b.h || a.n !== b.n;
+  const focusChanged = a.focus !== b.focus;
+  if (!what.length && !contentChanged && !focusChanged) {
+    if (name === 'hover') return '';
+    if (name === 'key' && !/enter|escape|esc|tab/i.test(String(input.keys || ''))) return '';
+    return (
+      `[NO VISIBLE CHANGE] After this ${name} the page looks exactly the same (same URL, text, elements, focus, scroll). ` +
+      'The action probably did not take effect: the target may be wrong, disabled, covered, or the page needs more time. ' +
+      'Check the screenshot, then retry with a ref from find/read_page, call dismiss_popups, or wait — do not assume it worked.'
+    );
+  }
+  if (what.length) return `[PAGE CHANGE] After this ${name}: ${what.join('; ')}.`;
+  return '';
 }
 
 function describeUserEvents(ev) {
@@ -4116,8 +4184,9 @@ function inputCoords(input) {
 async function watchBefore(name, input, ctx) {
   const tab = await resolveTab(input, ctx).catch(() => null);
   if (!tab || !/^https?:|^file:/i.test(tab.url || '') || RESTRICTED.test(tab.url || '')) return null;
-  const cur = await watchProbe(tab.id, 'drain');
-  const out = { tabId: tab.id, note: '' };
+  const wantSig = EFFECT_TOOLS.has(name);
+  const cur = await watchProbe(tab.id, 'drain', wantSig);
+  const out = { tabId: tab.id, note: '', before: wantSig ? cur : null, startedAt: Date.now() };
   if (!cur) return out;
   const mark = watchMarks.get(tab.id);
   const userParts = describeUserEvents(cur.ev || []);
@@ -4176,10 +4245,10 @@ async function watchBefore(name, input, ctx) {
   return out;
 }
 
-async function watchAfter(tabId, name, input, result) {
+async function watchAfter(tabId, name, input, result, watch = null) {
   if (name === 'scroll' && !result?.isError && lastShot.has(tabId)) {
     const t0 = (result.content || []).find((c) => c.type === 'text');
-    if (t0) t0.text += ' Coordinates from earlier screenshots are no longer valid; take a new screenshot before clicking by coordinate.';
+    if (t0) t0.text += ' Coordinates from screenshots taken before this scroll are no longer valid.';
   }
   // Let smooth scrolling / layout shifts caused by our own step finish before taking the baseline.
   let prev = await watchProbe(tabId, 'peek');
@@ -4189,8 +4258,24 @@ async function watchAfter(tabId, name, input, result) {
     if (!nxt || (nxt.sy === prev.sy && nxt.sx === prev.sx && nxt.url === prev.url)) break;
     prev = nxt;
   }
-  const cur = await watchProbe(tabId, 'reset');
+  const cur = await watchProbe(tabId, 'reset', !!watch?.before);
   if (!cur) return;
+  if (watch?.before?.sig && !result?.isError && Array.isArray(result?.content)) {
+    const newTabs = (openedBy.get(tabId) || []).filter((t) => t.at >= watch.startedAt);
+    const eff = describeEffect(name, input, watch.before, cur, newTabs);
+    if (eff) result.content.push({ type: 'text', text: eff });
+  }
+  if (watch && !watch.blocked && AUTO_SHOT_TOOLS.has(name) && !result?.isError && Array.isArray(result?.content) && (await autoShotEnabled())) {
+    // Like a human glancing at the screen after acting: the agent always sees the outcome.
+    try {
+      const tab = await chrome.tabs.get(tabId);
+      if (/^https?:|^file:/i.test(tab.url || '') && !RESTRICTED.test(tab.url || '') && !sessions.get(tabId)?.dialog) {
+        const shot = await captureTab(tab);
+        result.content.push({ type: 'image', mediaType: 'image/jpeg', data: shot.data });
+        result.content.push({ type: 'text', text: `Screenshot after this step, ${shot.w}x${shot.h}px (coordinates for the next click come from this image).` });
+      }
+    } catch {}
+  }
   watchMarks.set(tabId, {
     at: Date.now(),
     url: cur.url,
@@ -4228,7 +4313,7 @@ export async function executeTool(name, input = {}, ctx = {}) {
       throw e;
     }
     if (watch?.tabId) {
-      await watchAfter(watch.tabId, name, input || {}, res).catch(() => {});
+      await watchAfter(watch.tabId, name, input || {}, res, watch).catch(() => {});
       if (watch.note && res && Array.isArray(res.content)) res.content.unshift({ type: 'text', text: watch.note });
     }
     return res;

@@ -462,6 +462,7 @@ function openSettings() {
   $('setShowCursor').checked = settings.showCursor !== false;
   $('setLanguage').value = settings.language || 'auto';
   $('setHumanPace').checked = settings.humanPace !== false;
+  $('setAutoShot').checked = settings.autoScreenshot !== false;
   $('setWorkInBackground').checked = settings.workInBackground !== false;
   $('setGroupTabs').checked = settings.groupTabs !== false;
   $('setCollapseDone').checked = !!settings.collapseDoneGroups;
@@ -477,6 +478,7 @@ async function saveGeneral() {
   };
   settings.showCursor = $('setShowCursor').checked;
   settings.humanPace = $('setHumanPace').checked;
+  settings.autoScreenshot = $('setAutoShot').checked;
   settings.workInBackground = $('setWorkInBackground').checked;
   settings.groupTabs = $('setGroupTabs').checked;
   settings.collapseDoneGroups = $('setCollapseDone').checked;

@@ -12,6 +12,7 @@ export const DEFAULT_SETTINGS = {
   browserId: '', // stable id of this browser profile for the broker / MCP routing
   browserDefaultProfileId: null, // the model this browser "feeds from" (shown to MCP clients)
   showCursor: true,
+  autoScreenshot: true, // attach a screenshot after each page action so the agent always sees the result
   humanPace: true, // natural mouse paths and per-character typing
   workInBackground: true, // the agent keeps working in its own tab while the user uses other tabs
   groupTabs: true, // put the agent's tabs in task-specific tab groups
