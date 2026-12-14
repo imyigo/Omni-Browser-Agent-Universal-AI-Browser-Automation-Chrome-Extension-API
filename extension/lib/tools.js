@@ -21,6 +21,15 @@ const runs = new Map(); // runKey -> { tabId, groupId, ownGroup, state, lastUsed
 const tasks = new Map(); // taskKey -> { taskName, groupId, tabId, color, lastUrl, lastUsed }
 const ourGroups = new Set(); // tab groups created by Omni (renamed per state; user groups are never renamed)
 const groupTasks = new Map(); // groupId -> { taskKey, taskName, color }
+// An MCP agent (Antigravity, Cursor…) keeps one "home" tab and colour across restarts and quiet periods,
+// so it never scatters new tabs and groups: agent profile -> { tabId, groupId, color, noGroup, lastUsed }.
+const agentHomes = new Map();
+const groupingTabs = new Set(); // tabs Omni is grouping right now: their groupId change is ours, not the user's
+const movedTabs = new Map(); // tabId -> time it moved to another window (it leaves its group for a moment)
+const groupPaint = new Map(); // groupId -> titles Omni painted recently (to tell a user's rename from ours)
+const userTitled = new Set(); // our groups the user renamed: Omni leaves their title and colour alone
+const RUN_IDLE_MS = 120000; // an MCP agent with no call for 2 min is between tasks: calm look, same tab
+const RUN_END_MS = 1800000; // …and its run ends after 30 min (or 10 min once its MCP process is gone)
 const pausedRuns = new Map(); // runKey -> { paused: boolean, waiters: Function[] }
 const notifTabs = new Map(); // notificationId -> tabId
 const statusListeners = new Set(); // in-process listeners for background.js
@@ -54,7 +63,7 @@ export async function pauseRun(key) {
   await paintGroup(r);
   saveRuns();
   announce(key, r);
-  syncOverlay(key, r, 'state').catch(() => {});
+  for (const id of runTabs(r)) syncOverlay(key, r, 'state', id).catch(() => {});
   return true;
 }
 
@@ -75,7 +84,7 @@ export async function resumeRun(key) {
   await paintGroup(r);
   saveRuns();
   announce(key, r);
-  syncOverlay(key, r, 'state').catch(() => {});
+  for (const id of runTabs(r)) syncOverlay(key, r, 'state', id).catch(() => {});
   return true;
 }
 
@@ -112,6 +121,81 @@ function pickTaskColor(taskKey) {
   return TASK_COLORS[h % TASK_COLORS.length];
 }
 
+// Chrome tab group colours an agent can own. Yellow, blue and green mean "needs you", "paused" and "done".
+const AGENT_COLORS = ['orange', 'purple', 'cyan', 'pink', 'red', 'grey'];
+const ACCENT_HEX = { orange: '#d97757', purple: '#9061c9', cyan: '#0e9fb5', pink: '#d4508f', red: '#d64b3f', grey: '#6b7280', blue: '#3b82f6' };
+
+function profileKey(profile, agentName) {
+  const raw = profile && profile !== 'generic' ? profile : agentName || '';
+  return String(raw).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') || 'mcp';
+}
+
+// A run that is working right now (not between tasks, not left behind by an MCP process that exited).
+function isLive(r) {
+  return !!r && r.state !== 'done' && r.state !== 'idle' && !r.orphan;
+}
+
+function runTabs(r) {
+  const out = Array.isArray(r?.tabs) ? r.tabs.filter(Number.isInteger) : [];
+  if (Number.isInteger(r?.tabId) && !out.includes(r.tabId)) out.unshift(r.tabId);
+  return out;
+}
+
+function addRunTab(r, tabId) {
+  if (!r || !Number.isInteger(tabId)) return false;
+  if (!Array.isArray(r.tabs)) r.tabs = [];
+  if (r.tabs.includes(tabId)) return false;
+  r.tabs.push(tabId);
+  while (r.tabs.length > 12) r.tabs.shift();
+  return true;
+}
+
+// The run that owns a tab (its working tab first, then any other tab it uses).
+function runForTab(tabId) {
+  let hit = null;
+  for (const [key, r] of runs) {
+    if (r.tabId === tabId) return [key, r];
+    if (!hit && Array.isArray(r.tabs) && r.tabs.includes(tabId)) hit = [key, r];
+  }
+  return hit;
+}
+
+// Same agent, same colour (the first agent is orange like the overlay); a second agent working at the same time gets its own.
+function agentColor(profile, key) {
+  const taken = new Set([...runs.entries()].filter(([k, o]) => k !== key && isLive(o)).map(([, o]) => o.color));
+  const home = agentHomes.get(profile);
+  if (home?.color && !taken.has(home.color)) return home.color;
+  return AGENT_COLORS.find((c) => !taken.has(c)) || 'orange';
+}
+
+function rememberHome(r) {
+  if (!r?.mcp || !r.profile) return;
+  agentHomes.set(r.profile, {
+    tabId: Number.isInteger(r.tabId) ? r.tabId : null,
+    groupId: r.groupId ?? null,
+    color: r.color || 'orange',
+    noGroup: !!r.noGroup,
+    lastUsed: Date.now(),
+  });
+  if (agentHomes.size > 20) {
+    const oldest = [...agentHomes.entries()].sort((a, b) => (a[1].lastUsed || 0) - (b[1].lastUsed || 0))[0];
+    if (oldest) agentHomes.delete(oldest[0]);
+  }
+}
+
+// chrome.tabs.group, marked as ours so the groupId change it causes is not taken for the user's.
+async function groupTab(opts) {
+  const ids = [].concat(opts.tabIds || []);
+  for (const id of ids) groupingTabs.add(id);
+  try {
+    return await chrome.tabs.group(opts);
+  } finally {
+    setTimeout(() => ids.forEach((id) => groupingTabs.delete(id)), 900);
+  }
+}
+
+const cleanTitle = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+
 function normalizeUrl(raw) {
   if (!raw) return '';
   const u = /^[a-z][a-z0-9+.-]*:/i.test(raw) ? raw : 'https://' + raw;
@@ -142,6 +226,11 @@ function loadRuns() {
         for (const [k, v] of Object.entries(omniRuns?.runs || {})) if (!runs.has(k)) runs.set(k, v);
         for (const g of omniRuns?.groups || []) ourGroups.add(g);
         for (const [g, v] of Object.entries(omniRuns?.groupTasks || {})) if (!groupTasks.has(Number(g))) groupTasks.set(Number(g), v);
+        for (const [p, v] of Object.entries(omniRuns?.homes || {})) if (!agentHomes.has(p)) agentHomes.set(p, v);
+        for (const [g, v] of Object.entries(omniRuns?.paint || {})) if (!groupPaint.has(Number(g))) groupPaint.set(Number(g), v);
+        for (const g of omniRuns?.userTitled || []) userTitled.add(g);
+        // The pause gate lives in memory: rebuild it for runs that were paused before the worker restarted.
+        for (const [k, v] of runs) if (v.state === 'paused' && !pausedRuns.has(k)) pausedRuns.set(k, { paused: true, waiters: [] });
       })
       .catch(() => {});
   }
@@ -161,6 +250,9 @@ function saveRuns() {
         tasks: recentTasks,
         groups: [...ourGroups],
         groupTasks: Object.fromEntries(groupTasks),
+        homes: Object.fromEntries(agentHomes),
+        paint: Object.fromEntries(groupPaint),
+        userTitled: [...userTitled],
       },
     })
     .catch(() => {});
@@ -202,22 +294,40 @@ function groupLookFor(r) {
     if (st === 'handoff') return { title: `${r.taskName} · !`, color: 'yellow' };
     if (st === 'paused') return { title: `${r.taskName} · ⏸`, color: 'blue' };
     if (st === 'done') return { title: `${r.taskName} ✓`, color: 'green' };
+    if (st === 'idle') return { title: r.taskName, color: r.color || 'orange' };
     return { title: `${r.taskName} · …`, color: r.color || 'orange' };
+  }
+  if (r.mcp) {
+    // An MCP agent's group is named after the agent and keeps its colour; only the state word changes.
+    const agent = cleanGroupTitle(r.agentName || 'Omni', 18);
+    if (st === 'approval') return { title: tr('group.agentApproval', `${agent} · needs you`, { agent }), color: 'yellow' };
+    if (st === 'handoff') return { title: tr('group.agentHandoff', `${agent} · needs you`, { agent }), color: 'yellow' };
+    if (st === 'paused') return { title: tr('group.agentPaused', `${agent} · paused`, { agent }), color: 'blue' };
+    if (st === 'running') return { title: tr('group.agentRunning', `${agent} · working`, { agent }), color: r.color || 'orange' };
+    return { title: agent, color: r.color || 'orange' }; // between tasks / finished: just the agent's name
   }
   return (GROUP_LOOK[st] || GROUP_LOOK.running)(r.title || '');
 }
 
 async function paintGroup(r) {
-  if (r.groupId == null || !r.ownGroup || !chrome.tabGroups) return;
+  if (r.groupId == null || !r.ownGroup || !chrome.tabGroups || userTitled.has(r.groupId)) return;
+  const look = groupLookFor(r);
+  const sig = `${r.groupId}|${look.title}|${look.color}`;
+  if (r.painted === sig) return; // nothing to change: no flicker, no extra group events
   try {
-    await chrome.tabGroups.update(r.groupId, groupLookFor(r));
+    const recent = groupPaint.get(r.groupId) || [];
+    groupPaint.set(r.groupId, [...recent.filter((x) => x !== look.title), look.title].slice(-6));
+    await chrome.tabGroups.update(r.groupId, look);
+    r.painted = sig;
   } catch {
     r.groupId = null;
+    r.painted = '';
   }
 }
 
 function rememberTask(r, knownUrl = '') {
   if (knownUrl && !/^about:blank|^chrome:\/\/newtab/i.test(knownUrl)) r.lastUrl = knownUrl;
+  rememberHome(r);
   if (r.groupId != null && r.ownGroup) {
     ourGroups.add(r.groupId);
     groupTasks.set(r.groupId, {
@@ -300,61 +410,63 @@ async function findExistingUrlTab(rawUrl, preferredGroupId = null) {
   return null;
 }
 
-// Put `tabId` into the run's task-specific group (creating the group on first use).
+// Put `tabId` into the run's group (creating it on first use). Never pulls a tab out of the user's own
+// group, and never puts back a tab the user took out of the group.
 async function joinGroup(r, tabId = r.tabId) {
-  if (!chrome.tabGroups || !(await workspacePrefs()).group) return;
+  if (!chrome.tabGroups || r.noGroup || !(await workspacePrefs()).group) return;
   try {
     const tab = await chrome.tabs.get(tabId);
     if (r.groupId != null && tab.groupId === r.groupId) {
       rememberTask(r);
       return;
     }
+    const inGroup = tab.groupId !== -1 && tab.groupId != null;
+    const isOurGroup = inGroup && ourGroups.has(tab.groupId);
+    if (inGroup && !isOurGroup) {
+      // The user's own group: work inside it as it is (it is never renamed or emptied).
+      if (r.groupId == null && tabId === r.tabId) {
+        r.groupId = tab.groupId;
+        r.ownGroup = false;
+        r.painted = '';
+        rememberTask(r);
+      }
+      return;
+    }
     if (r.groupId != null) {
       try {
         const g = await chrome.tabGroups.get(r.groupId);
-        // If the user dragged this tab to another Chrome window, create a matching group in the new window!
         if (g.windowId !== tab.windowId) {
-          r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
-          r.ownGroup = true;
-          ourGroups.add(r.groupId);
-          rememberTask(r, tab.url);
-          await paintGroup(r);
+          // The working tab went to another window: give it a matching group there.
+          if (tabId === r.tabId) {
+            r.groupId = await groupTab({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+            r.ownGroup = true;
+            r.painted = '';
+            ourGroups.add(r.groupId);
+            rememberTask(r, tab.url);
+            await paintGroup(r);
+          }
           return;
         }
-        await chrome.tabs.group({ groupId: r.groupId, tabIds: [tabId] });
+        await groupTab({ groupId: r.groupId, tabIds: [tabId] });
         rememberTask(r, tab.url);
         return;
       } catch {
         r.groupId = null;
       }
     }
-    const existingMeta = tab.groupId !== -1 && tab.groupId != null ? groupTasks.get(tab.groupId) : null;
-    const isOurGroup = tab.groupId !== -1 && tab.groupId != null && ourGroups.has(tab.groupId);
-    const differentChatOwner = !!(r.mcp && r.runKey && existingMeta?.ownerRun && existingMeta.ownerRun !== r.runKey);
-    const sameTaskGroup =
-      isOurGroup &&
-      !differentChatOwner &&
-      (!r.taskKey || !existingMeta?.taskKey || existingMeta.taskKey === r.taskKey);
-
-    if (tab.groupId !== -1 && tab.groupId != null && !isOurGroup) {
-      // User's own manual group: keep it intact unless a dedicated task group was explicitly requested.
-      if (r.taskKey) {
-        r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
-        r.ownGroup = true;
-        ourGroups.add(r.groupId);
-      } else {
-        r.groupId = tab.groupId;
-        r.ownGroup = false;
-      }
-    } else if (sameTaskGroup) {
+    const meta = isOurGroup ? groupTasks.get(tab.groupId) : null;
+    // Another agent that is working right now keeps its group; a quiet or finished one's group can be reused.
+    const otherLive = !!(meta?.ownerRun && meta.ownerRun !== r.runKey && isLive(runs.get(meta.ownerRun)));
+    const sameTaskGroup = isOurGroup && !(r.mcp && otherLive) && (!r.taskKey || !meta?.taskKey || meta.taskKey === r.taskKey);
+    if (sameTaskGroup) {
       r.groupId = tab.groupId;
       r.ownGroup = true;
     } else {
-      // Either ungrouped, or belongs to a DIFFERENT Omni task: create a dedicated task-specific group!
-      r.groupId = await chrome.tabs.group({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
+      r.groupId = await groupTab({ tabIds: [tabId], createProperties: { windowId: tab.windowId } });
       r.ownGroup = true;
       ourGroups.add(r.groupId);
     }
+    r.painted = '';
     rememberTask(r);
     await paintGroup(r);
   } catch {}
@@ -363,14 +475,24 @@ async function joinGroup(r, tabId = r.tabId) {
 export async function activeRuns() {
   await loadRuns();
   const out = [];
+  const strip = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
   for (const [key, r] of runs) {
     const tab = await chrome.tabs.get(r.tabId).catch(() => null);
+    const tabsInfo = [];
+    for (const id of runTabs(r)) {
+      const tb = id === r.tabId ? tab : await chrome.tabs.get(id).catch(() => null);
+      if (tb) tabsInfo.push({ id: tb.id, title: strip(tb.title || tb.url), url: tb.url || tb.pendingUrl || '', favIconUrl: tb.favIconUrl || '', active: !!tb.active, working: tb.id === r.tabId });
+    }
     out.push({
       run: key,
       tabId: r.tabId,
       windowId: tab?.windowId ?? null,
-      title: (tab?.title || tab?.url || '').replace(/^(?:🟠|🟡|⏸)\s+/, ''),
+      title: strip(tab?.title || tab?.url || ''),
+      url: tab?.url || tab?.pendingUrl || '',
       favIconUrl: tab?.favIconUrl || '',
+      tabs: tabsInfo,
+      color: r.color || 'orange',
+      profile: r.profile || '',
       groupId: r.groupId ?? null,
       taskName: r.taskName || '',
       agentName: r.agentName || 'Omni',
@@ -389,16 +511,18 @@ function broadcastRuns() {
   activeRuns()
     .then((list) => {
       chrome.runtime.sendMessage({ type: 'runs-update', runs: list }).catch(() => {});
-      if (list.length > 0) {
-        const needsApproval = list.some((x) => x.state === 'approval');
-        const needsHandoff = list.some((x) => x.state === 'handoff');
-        const allPaused = list.every((x) => x.state === 'paused');
-        const badgeText = needsApproval ? '?' : needsHandoff ? '!' : allPaused ? '⏸' : list.length > 1 ? String(list.length) : '●';
+      const live = list.filter((x) => x.state !== 'idle');
+      if (live.length > 0) {
+        const needsApproval = live.some((x) => x.state === 'approval');
+        const needsHandoff = live.some((x) => x.state === 'handoff');
+        const allPaused = live.every((x) => x.state === 'paused');
+        const badgeText = needsApproval ? '?' : needsHandoff ? '!' : allPaused ? '⏸' : live.length > 1 ? String(live.length) : '●';
         const badgeColor = needsApproval || needsHandoff ? '#eab308' : allPaused ? '#3b82f6' : '#d97757';
         chrome.action.setBadgeText({ text: badgeText }).catch(() => {});
         chrome.action.setBadgeBackgroundColor({ color: badgeColor }).catch(() => {});
       } else {
-        chrome.runtime.sendMessage({ type: 'runs-idle' }).catch(() => {});
+        chrome.action.setBadgeText({ text: '' }).catch(() => {});
+        if (!list.length) chrome.runtime.sendMessage({ type: 'runs-idle' }).catch(() => {});
       }
     })
     .catch(() => {});
@@ -425,16 +549,19 @@ async function notifyIfAway(kind, r) {
   } catch {}
 }
 
-function announce(key, r) {
+function announce(key, r, extra = {}) {
   const payload = {
     run: key,
     tabId: r.tabId,
+    tabs: runTabs(r),
     groupId: r.groupId ?? null,
     taskName: r.taskName || '',
     agentName: r.agentName || '',
+    profile: r.profile || '',
     state: r.state || 'running',
     obstacles: Array.isArray(r.obstacles) ? r.obstacles : [],
     mcp: !!r.mcp,
+    ...extra,
   };
   chrome.runtime.sendMessage({ type: 'run-tab', ...payload }).catch(() => {});
   for (const fn of statusListeners) {
@@ -474,15 +601,18 @@ export async function ensurePanelGroup({ tabId, windowId, title = '' } = {}) {
 }
 
 // Start a run bound to a task-specific tab & group. Reuses an existing tab for that task instead of opening a duplicate.
-export async function beginRun(key, { tabId, windowId, mcp = false, task = '', title = '', url = '', agentName = '' } = {}) {
+export async function beginRun(key, { tabId, windowId, mcp = false, task = '', title = '', url = '', agentName = '', profile = '' } = {}) {
   await loadRuns();
   const explicitTabId = Number.isInteger(tabId);
   const prev = runs.get(key);
   const taskName = formatTaskName(task) || prev?.taskName || '';
   const taskKey = taskKeyOf(taskName);
-  let color = prev?.color || pickTaskColor(taskKey || (mcp ? key : ''));
+  const prof = mcp ? profileKey(profile || prev?.profile, agentName || prev?.agentName) : '';
+  let color = prev?.color || (taskKey ? pickTaskColor(taskKey) : mcp ? agentColor(prof, key) : pickTaskColor(''));
   let groupId = prev?.groupId ?? null;
   let ownGroup = prev?.ownGroup ?? false;
+  let noGroup = !!prev?.noGroup;
+  let replaces = null; // a quiet run whose tab this run takes over
 
   // 1. If a tab already exists for this task, reuse it — never open a new tab on top of it!
   //    If the user closed that task's tab earlier, automatically reopen its lastUrl!
@@ -513,6 +643,23 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
     }
   }
 
+  // 1b. An MCP agent comes back to its own tab and group (after a quiet period or a restart of its MCP
+  //     process) instead of taking whatever tab happens to be active — so it never scatters new groups.
+  if (mcp && !explicitTabId && !existingTask && !Number.isInteger(tabId)) {
+    const home = agentHomes.get(prof);
+    const ht = Number.isInteger(home?.tabId) ? await chrome.tabs.get(home.tabId).catch(() => null) : null;
+    const holder = ht ? runForTab(ht.id) : null;
+    if (ht && (!holder || holder[0] === key || !isLive(holder[1]))) {
+      tabId = ht.id;
+      if (holder && holder[0] !== key) replaces = holder[0];
+      groupId = ht.groupId !== -1 ? ht.groupId : null;
+      ownGroup = groupId != null && ourGroups.has(groupId);
+      noGroup = !!home.noGroup && groupId == null;
+      if (home.color && ![...runs.entries()].some(([k, o]) => k !== key && k !== replaces && isLive(o) && o.color === home.color)) color = home.color;
+      if (ht.url && !isBlankTab(ht)) lastUrl = ht.url;
+    }
+  }
+
   // 2. Fallback to active tab if no tabId resolved yet.
   if (!Number.isInteger(tabId)) {
     const act = await activeTabOf(windowId);
@@ -522,19 +669,31 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
 
   // 3. Isolate distinct chats / tasks:
   //    - If starting a NEW task while another task is running in the candidate tab's group, open a fresh tab.
-  //    - If a DIFFERENT desktop/MCP chat starts without pinning an explicit tabId and the candidate tab belongs
-  //      to another chat's Omni tab group, open a fresh tab in its OWN separate tab group!
-  if (!existingTask) {
+  //    - If another agent is working in the candidate tab right now, open a fresh tab in its OWN tab group.
+  //      A quiet run's tab is taken over instead (same tab, same group: nothing new appears).
+  if (!existingTask && !replaces) {
     const cand = await chrome.tabs.get(tabId).catch(() => null);
-    if (cand && cand.groupId !== -1 && ourGroups.has(cand.groupId)) {
-      const meta = groupTasks.get(cand.groupId);
-      const otherTaskRunning = taskKey && [...runs.values()].some((o) => o.groupId === cand.groupId && o.taskKey && o.taskKey !== taskKey);
-      const differentDesktopChat = mcp && !explicitTabId && meta?.ownerRun && meta.ownerRun !== key;
-      if ((otherTaskRunning && meta?.taskKey && meta.taskKey !== taskKey) || differentDesktopChat) {
+    if (cand) {
+      const inOurs = cand.groupId !== -1 && ourGroups.has(cand.groupId);
+      const meta = inOurs ? groupTasks.get(cand.groupId) : null;
+      const holder = runForTab(cand.id);
+      const ownerKey = holder && holder[0] !== key ? holder[0] : meta?.ownerRun && meta.ownerRun !== key ? meta.ownerRun : '';
+      const owner = ownerKey ? runs.get(ownerKey) : null;
+      const otherTaskRunning = inOurs && taskKey && [...runs.values()].some((o) => o.groupId === cand.groupId && o.taskKey && o.taskKey !== taskKey);
+      let isolate = !!(otherTaskRunning && meta?.taskKey && meta.taskKey !== taskKey);
+      if (mcp && !explicitTabId && owner) {
+        if (isLive(owner)) isolate = true;
+        else if (owner.tabId === cand.id) replaces = ownerKey;
+      }
+      if (isolate) {
         const bg = (await workspacePrefs()).bg;
         const created = await chrome.tabs.create({ active: !bg, windowId: cand.windowId });
         tabId = created.id;
         groupId = null;
+        ownGroup = false;
+        noGroup = false;
+      } else if (cand.groupId !== -1 && cand.groupId !== groupId && !Number.isInteger(prev?.tabId)) {
+        groupId = null; // joinGroup works out which group the tab is in
         ownGroup = false;
       }
     }
@@ -542,24 +701,32 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
 
   const boundTab = await chrome.tabs.get(tabId).catch(() => null);
   if (boundTab?.url && !isBlankTab(boundTab)) lastUrl = boundTab.url;
+  // The same agent coming back (a restarted MCP process) keeps all of its tabs, not only the working one.
+  const heir = replaces ? runs.get(replaces) : null;
+  const inherited = heir && heir.mcp && heir.profile === prof ? runTabs(heir) : [];
   const r = {
     runKey: key,
     tabId,
+    tabs: [...new Set([tabId, ...(Array.isArray(prev?.tabs) ? prev.tabs : []), ...inherited])].slice(0, 12),
     groupId,
     ownGroup,
+    noGroup,
     state: 'running',
     title: cleanGroupTitle(title) || prev?.title || '',
     lastUsed: Date.now(),
     startedAt: prev?.startedAt || Date.now(),
     step: prev?.step || 0,
     mcp,
+    profile: prof,
     agentName: agentName || prev?.agentName || '',
     taskKey,
     taskName,
     color,
     lastUrl,
+    plan: prev?.plan || null,
     obstacles: Array.isArray(prev?.obstacles) ? prev.obstacles : [],
   };
+  if (replaces) await releaseRun(replaces, key, r.tabs);
   runs.set(key, r);
   await joinGroup(r);
   await paintGroup(r);
@@ -567,10 +734,27 @@ export async function beginRun(key, { tabId, windowId, mcp = false, task = '', t
   saveRuns();
   announce(key, r);
   syncOverlay(key, r, 'start').catch(() => {});
-  return { tabId: r.tabId, groupId: r.groupId, taskName: r.taskName, lastUrl: r.lastUrl, reopened: !existingTask && !!savedTask?.lastUrl };
+  return { tabId: r.tabId, groupId: r.groupId, taskName: r.taskName, lastUrl: r.lastUrl, reopened: !existingTask && !!savedTask?.lastUrl, tookOver: !!replaces };
 }
 
-export async function endRun(key) {
+// A quiet run hands its tab over to a new run of the same agent (e.g. after the MCP process restarted):
+// no "done" flash, no new group — the same tab simply keeps working.
+async function releaseRun(oldKey, byKey, keep) {
+  const kept = new Set([].concat(keep ?? []));
+  const o = runs.get(oldKey);
+  if (!o) return;
+  runs.delete(oldKey);
+  const p = pausedRuns.get(oldKey);
+  if (p) {
+    p.paused = false;
+    for (const fn of p.waiters.splice(0)) fn();
+    pausedRuns.delete(oldKey);
+  }
+  for (const id of runTabs(o)) if (!kept.has(id)) syncOverlay(oldKey, { ...o, state: 'done' }, 'stop', id, true).catch(() => {});
+  announce(oldKey, { ...o, state: 'done' }, { replacedBy: byKey });
+}
+
+export async function endRun(key, { silent = false } = {}) {
   await loadRuns();
   // Release any paused waiters so stopped runs never hang.
   const p = pausedRuns.get(key);
@@ -583,6 +767,7 @@ export async function endRun(key) {
   if (!r) return;
   runs.delete(key);
   const elapsed = Date.now() - (r.startedAt || Date.now());
+  const wasQuiet = r.state === 'idle';
   r.state = 'done';
   // Another run may still be working in the same group.
   const busy = [...runs.values()].some((o) => o.groupId != null && o.groupId === r.groupId);
@@ -593,21 +778,28 @@ export async function endRun(key) {
       if (!gTabs.some((tb) => tb.active)) chrome.tabGroups.update(r.groupId, { collapsed: true }).catch(() => {});
     }
   }
+  rememberHome(r);
   saveRuns();
   announce(key, r);
-  syncOverlay(key, r, 'stop').catch(() => {});
-  if (elapsed >= 8000) notifyIfAway('done', r).catch(() => {});
+  runTabs(r).forEach((id, i) => syncOverlay(key, r, 'stop', id, silent || wasQuiet || i > 0).catch(() => {}));
+  // MCP runs have no explicit end (they time out), so only a panel task that finished is announced.
+  if (elapsed >= 8000 && !r.mcp) notifyIfAway('done', r).catch(() => {});
 }
 
 export async function setRunState(key, state) {
   await loadRuns();
   const r = runs.get(key);
   if (!r || r.state === state) return;
+  const was = r.state;
   r.state = state;
   await paintGroup(r);
   saveRuns();
   announce(key, r);
-  syncOverlay(key, r, 'state').catch(() => {});
+  for (const id of runTabs(r)) {
+    // Between tasks the page goes back to normal (no border, no notch, no tab mark); the pointer fades out.
+    if (state === 'idle') syncOverlay(key, r, 'stop', id, true).catch(() => {});
+    else syncOverlay(key, r, was === 'idle' ? 'start' : 'state', id).catch(() => {});
+  }
   if (state === 'approval') notifyIfAway('approval', r).catch(() => {});
 }
 
@@ -638,34 +830,72 @@ async function updateRunObstacles(ctx, obstacles) {
   if (stateChanged) await paintGroup(r);
   saveRuns();
   announce(ctx.run, r);
-  syncOverlay(ctx.run, r, 'state').catch(() => {});
+  for (const id of runTabs(r)) syncOverlay(ctx.run, r, 'state', id).catch(() => {});
 }
 
-// MCP clients have no explicit start/end: bind on first use, release after a quiet period.
-export async function touchMcpRun(key, { tabId, windowId, task = '', agentName = '' } = {}) {
+// MCP clients have no explicit start/end: bind on first use; after a quiet period the run goes "idle"
+// (same tab, same group, calm look) and wakes up on the next call. A waiting state (handoff, paused,
+// approval) is never overwritten by a call — only the user or the agent's own wait ends it.
+export async function touchMcpRun(key, { tabId, windowId, task = '', agentName = '', profile = '' } = {}) {
   await loadRuns();
   const r = runs.get(key);
   if (r) {
     r.lastUsed = Date.now();
+    r.orphan = false;
     if (agentName && !r.agentName) r.agentName = agentName;
     if (task && taskKeyOf(task) && taskKeyOf(task) !== r.taskKey) {
-      await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName: agentName || r.agentName });
+      await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName: agentName || r.agentName, profile: profile || r.profile });
       return;
     }
-    if (r.state !== 'running') await setRunState(key, 'running');
+    if (r.state === 'idle' || r.state === 'done') await setRunState(key, 'running');
+    else saveRuns();
     return;
   }
-  await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName });
+  await beginRun(key, { tabId: Number.isInteger(tabId) ? tabId : undefined, windowId, mcp: true, task, agentName, profile });
 }
 
-setInterval(async () => {
+// The MCP process behind a run exited (the broker told us): the run goes quiet right away, so the agent's
+// next process takes the same tab and group back instead of opening a new one.
+export async function markRunOrphaned(key) {
   await loadRuns();
-  const now = Date.now();
-  for (const [key, r] of runs) {
-    // MCP clients: 3 min without calls. Panel runs end explicitly; 30 min is only a safety net.
-    if (now - r.lastUsed > (r.mcp ? 180000 : 1800000)) endRun(key);
+  const r = runs.get(key);
+  if (!r) return false;
+  r.orphan = true;
+  const p = pausedRuns.get(key);
+  if (p) {
+    p.paused = false;
+    for (const fn of p.waiters.splice(0)) fn();
+    pausedRuns.delete(key);
   }
-}, 30000);
+  if (r.state !== 'idle') await setRunState(key, 'idle');
+  else saveRuns();
+  return true;
+}
+
+export async function sweepRuns(now = Date.now()) {
+  await loadRuns();
+  for (const [key, r] of [...runs]) {
+    const quiet = now - (r.lastUsed || 0);
+    if (!r.mcp) {
+      if (quiet > RUN_END_MS) await endRun(key);
+      continue;
+    }
+    if (quiet > RUN_END_MS || (r.orphan && quiet > 600000)) await endRun(key, { silent: true });
+    else if (r.state === 'running' && quiet > RUN_IDLE_MS) await setRunState(key, 'idle');
+  }
+}
+
+// Test hook: pretend a run has been quiet for `ms`, then sweep.
+export async function debugAgeRun(key, ms) {
+  await loadRuns();
+  const r = runs.get(key);
+  if (!r) return 'none';
+  r.lastUsed = (r.lastUsed || Date.now()) - Math.max(0, Number(ms) || 0);
+  await sweepRuns();
+  return runs.get(key)?.state || 'ended';
+}
+
+setInterval(() => sweepRuns().catch(() => {}), 30000);
 
 chrome.tabs.onReplaced.addListener((added, removed) => {
   for (const r of runs.values()) if (r.tabId === removed) r.tabId = added;
@@ -678,43 +908,132 @@ chrome.tabs.onRemoved.addListener(async (tabId) => {
   lastShot.delete(tabId);
   lastPointer.delete(tabId);
   watchMarks.delete(tabId);
+  movedTabs.delete(tabId);
   await loadRuns();
   for (const [key, r] of runs) {
-    if (r.tabId !== tabId || r.groupId == null) continue;
-    // Keep working in another tab of the same group, if there is one.
-    const rest = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
-    if (rest.length) {
-      r.tabId = rest[rest.length - 1].id;
+    if (Array.isArray(r.tabs) && r.tabs.includes(tabId)) r.tabs = r.tabs.filter((x) => x !== tabId);
+    if (r.tabId !== tabId) continue;
+    // Keep working in another of the run's tabs, or another tab of its group.
+    let next = runTabs(r).find((x) => x !== tabId);
+    if (!Number.isInteger(next) && r.groupId != null) {
+      const rest = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
+      if (rest.length) next = rest[rest.length - 1].id;
+    }
+    if (Number.isInteger(next)) {
+      r.tabId = next;
+      addRunTab(r, next);
+      rememberHome(r);
       announce(key, r);
-      syncOverlay(key, r, 'start').catch(() => {});
+      if (isLive(r)) syncOverlay(key, r, 'start').catch(() => {});
     }
   }
+  for (const h of agentHomes.values()) if (h.tabId === tabId) h.tabId = null;
   saveRuns();
 });
+
+// Moving a tab to another window drops it from its group for a moment: that is not the user ungrouping it.
+chrome.tabs.onAttached.addListener((tabId) => movedTabs.set(tabId, Date.now()));
+chrome.tabs.onDetached.addListener((tabId) => movedTabs.set(tabId, Date.now()));
+
+// The user moved the working tab out of its group, or into another one: follow them, never pull it back.
+async function onTabGroupChanged(tabId, groupId) {
+  if (groupingTabs.has(tabId)) return;
+  await loadRuns();
+  const own = [...runs.entries()].filter(([, r]) => r.tabId === tabId);
+  if (!own.length) return;
+  if (groupId === -1) {
+    await sleep(500);
+    const now = await chrome.tabs.get(tabId).catch(() => null);
+    if (!now || now.groupId !== -1 || groupingTabs.has(tabId)) return;
+    const moved = Date.now() - (movedTabs.get(tabId) || 0) < 3000;
+    for (const [key, r] of own) {
+      if (r.groupId == null) continue;
+      if (moved) {
+        joinGroup(r, tabId).then(() => saveRuns()).catch(() => {});
+        continue;
+      }
+      r.noGroup = true;
+      r.groupId = null;
+      r.ownGroup = false;
+      r.painted = '';
+      rememberHome(r);
+      announce(key, r);
+    }
+    saveRuns();
+    return;
+  }
+  for (const [key, r] of own) {
+    if (r.groupId === groupId) continue;
+    r.groupId = groupId;
+    r.ownGroup = ourGroups.has(groupId);
+    r.noGroup = false;
+    r.painted = '';
+    rememberTask(r);
+    if (r.ownGroup) await paintGroup(r);
+    announce(key, r);
+  }
+  saveRuns();
+}
+
+if (chrome.tabGroups?.onUpdated) {
+  // A title Omni did not paint means the user renamed the group: leave it alone from now on.
+  chrome.tabGroups.onUpdated.addListener((g) => {
+    if (!ourGroups.has(g.id) || userTitled.has(g.id)) return;
+    const recent = groupPaint.get(g.id);
+    if (!recent?.length || !g.title || recent.includes(g.title)) return;
+    userTitled.add(g.id);
+    saveRuns();
+  });
+}
+if (chrome.tabGroups?.onRemoved) {
+  chrome.tabGroups.onRemoved.addListener((g) => {
+    userTitled.delete(g.id);
+    groupPaint.delete(g.id);
+    for (const r of runs.values()) {
+      if (r.groupId === g.id) {
+        r.groupId = null;
+        r.ownGroup = false;
+        r.painted = '';
+      }
+    }
+    for (const h of agentHomes.values()) if (h.groupId === g.id) h.groupId = null;
+    saveRuns();
+  });
+}
 
 // Automatically re-show the persistent Claude-style HUD & glow and track lastUrl after navigation on a working tab.
 chrome.tabs.onUpdated.addListener(async (tabId, info, tab) => {
   if (info.status === 'loading' && info.url) {
     tabRefs.delete(tabId);
   }
-  if (info.url || info.status === 'complete') {
+  if (info.groupId !== undefined) onTabGroupChanged(tabId, info.groupId).catch(() => {});
+  if (info.url || info.status === 'complete' || info.title || info.favIconUrl) {
     await loadRuns();
     let dirty = false;
+    let mine = false;
     const u = info.url || tab?.url || '';
     for (const [key, r] of runs) {
-      if (r.tabId !== tabId) continue;
-      if (u && !isBlankTab({ url: u }) && r.lastUrl !== u) {
+      if (!runTabs(r).includes(tabId)) continue;
+      mine = true;
+      if (r.tabId === tabId && info.url && u && !isBlankTab({ url: u }) && r.lastUrl !== u) {
         rememberTask(r, u);
         dirty = true;
       }
-      if (info.status === 'complete') {
-        syncOverlay(key, r, 'start').catch(() => {});
-        broadcastRuns();
-      }
+      if (info.status === 'complete' && isLive(r)) syncOverlay(key, r, 'start', tabId).catch(() => {});
     }
     if (dirty) saveRuns();
+    if (mine) broadcastRunsSoon();
   }
 });
+
+let runsTimer = 0;
+function broadcastRunsSoon() {
+  if (runsTimer) return;
+  runsTimer = setTimeout(() => {
+    runsTimer = 0;
+    broadcastRuns();
+  }, 250);
+}
 
 async function resolveTab(input, ctx) {
   if (Number.isInteger(input.tabId)) {
@@ -737,6 +1056,7 @@ async function resolveTab(input, ctx) {
           const rest = await chrome.tabs.query({ groupId: r.groupId }).catch(() => []);
           if (rest.length) {
             r.tabId = rest[rest.length - 1].id;
+            addRunTab(r, r.tabId);
             rememberTask(r, rest[rest.length - 1].url);
             saveRuns();
             announce(ctx.run, r);
@@ -750,6 +1070,7 @@ async function resolveTab(input, ctx) {
           const reopened = await chrome.tabs.create({ url: reopenUrl, active: !bg, ...(Number.isInteger(ctx?.windowId) ? { windowId: ctx.windowId } : {}) });
           await waitForLoad(reopened.id);
           r.tabId = reopened.id;
+          addRunTab(r, reopened.id);
           r.groupId = null;
           r.ownGroup = false;
           await joinGroup(r, reopened.id);
@@ -1056,35 +1377,61 @@ async function humanPace() {
   return pacePref.on;
 }
 
-async function moveTo(tabId, x, y, modifiers = 0) {
-  if (!(await humanPace())) {
+// Moves the real (debugger) mouse and the visible pointer together. The page animates the pointer along a
+// curve and says where it started and how long the trip takes; the mouse events follow the same curve on the
+// same schedule, so the page gets its hover and click events exactly where the user sees the pointer.
+// vis: { rect, action, shape, held (button down, for drag), visualOnly (no mouse events) }, or false (no pointer).
+async function moveTo(tabId, x, y, modifiers = 0, vis = null) {
+  const human = await humanPace();
+  const held = !!vis?.held;
+  const bend = rand(-0.2, 0.2);
+  const g = vis === false
+    ? null
+    : await overlayCmd(tabId, { op: 'glide', x, y, rect: vis?.rect, action: vis?.action, shape: vis?.shape || '', human, bend, ...(held ? { minDur: 260 } : {}) });
+  const from = g ? { x: g.fx, y: g.fy } : lastPointer.get(tabId) || { x: x + rand(-160, 160), y: y + rand(-120, 120) };
+  let dur = g ? g.dur : human ? Math.round(Math.max(200, Math.min(720, 130 + Math.hypot(x - from.x, y - from.y) * 0.75))) : 0;
+  if (held) dur = Math.max(dur, 260);
+  if (vis?.visualOnly) {
+    if (g) {
+      lastPointer.set(tabId, { x, y });
+      if (dur > 0) await sleep(Math.min(dur, 720));
+    }
+    return g;
+  }
+  const btn = held ? { button: 'left', buttons: 1 } : {};
+  if (!human && !held) {
     await mouse(tabId, 'mouseMoved', x, y, { modifiers });
     lastPointer.set(tabId, { x, y });
-    return;
+    if (dur > 0) await sleep(Math.min(160, dur));
+    return g;
   }
-  const from = lastPointer.get(tabId) || { x: x + rand(-160, 160), y: y + rand(-120, 120) };
-  const dist = Math.hypot(x - from.x, y - from.y);
-  const steps = Math.max(6, Math.min(28, Math.round(dist / 28)));
-  // Quadratic Bezier with a perpendicular bend, eased in/out.
-  const mx = (from.x + x) / 2 + rand(-0.25, 0.25) * (y - from.y);
-  const my = (from.y + y) / 2 + rand(-0.25, 0.25) * (x - from.x);
+  // Quadratic Bezier with a perpendicular bend, eased in/out (the overlay uses the same formula).
+  const dx = x - from.x;
+  const dy = y - from.y;
+  const mx = (from.x + x) / 2 - bend * dy;
+  const my = (from.y + y) / 2 + bend * dx;
+  const steps = Math.max(held ? 10 : 6, Math.min(30, Math.round(dur / 22)));
+  const t0 = Date.now();
   for (let i = 1; i <= steps; i++) {
-    const t0 = i / steps;
-    const t = t0 < 0.5 ? 2 * t0 * t0 : 1 - Math.pow(-2 * t0 + 2, 2) / 2;
-    const px = (1 - t) * (1 - t) * from.x + 2 * (1 - t) * t * mx + t * t * x;
-    const py = (1 - t) * (1 - t) * from.y + 2 * (1 - t) * t * my + t * t * y;
-    await mouse(tabId, 'mouseMoved', Math.round(px), Math.round(py), { modifiers });
-    await sleep(rand(8, 18));
+    const wait = t0 + (dur * i) / steps - Date.now();
+    if (wait > 0) await sleep(wait);
+    const p = i / steps;
+    const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+    const px = (1 - e) * (1 - e) * from.x + 2 * (1 - e) * e * mx + e * e * x;
+    const py = (1 - e) * (1 - e) * from.y + 2 * (1 - e) * e * my + e * e * y;
+    await mouse(tabId, 'mouseMoved', Math.round(px), Math.round(py), { modifiers, ...btn });
   }
   lastPointer.set(tabId, { x, y });
+  return g;
 }
 
-async function trustedClick(tabId, x, y, { button = 'left', clickCount = 1, modifiers = 0, moved = false } = {}) {
+async function trustedClick(tabId, x, y, { button = 'left', clickCount = 1, modifiers = 0, moved = false, vis = null } = {}) {
   await attach(tabId);
-  if (!moved) await moveTo(tabId, x, y, modifiers);
+  if (!moved) await moveTo(tabId, x, y, modifiers, vis);
   const human = await humanPace();
   if (human) await sleep(rand(60, 140));
   for (let i = 1; i <= clickCount; i++) {
+    pressVisual(tabId, x, y);
     await mouse(tabId, 'mousePressed', x, y, { button, clickCount: i, modifiers });
     if (human) await sleep(rand(45, 110));
     await mouse(tabId, 'mouseReleased', x, y, { button, clickCount: i, modifiers });
@@ -1556,7 +1903,7 @@ function pageReadTree(opts) {
   walk(document.body || document.documentElement, 0, false);
   return {
     url: location.href,
-    title: document.title,
+    title: document.title.replace(/^(?:🟠|🟡|⏸)\s+/, ''), // without Omni's own working-tab mark
     tree: out.join('\n'),
     truncated,
     found,
@@ -1903,7 +2250,7 @@ function pageText(maxChars) {
   if (root !== document.body && document.body && t.length < 400) {
     t = (document.body.innerText || '').replace(/[ \t]+/g, ' ').replace(/\n{3,}/g, '\n\n').trim();
   }
-  return { title: document.title, url: location.href, text: t.slice(0, maxChars), truncated: t.length > maxChars, total: t.length };
+  return { title: document.title.replace(/^(?:🟠|🟡|⏸)\s+/, ''), url: location.href, text: t.slice(0, maxChars), truncated: t.length > maxChars, total: t.length };
 }
 
 function pageViewport() {
@@ -2156,31 +2503,61 @@ function pageScrollFallback(dx, dy, x, y, ref) {
 // (except the compact Stop button on the floating pill), so it never blocks page interaction.
 
 export function pageOverlay(cmd) {
+  cmd = cmd || {};
+  const op = cmd.op || 'sync';
   let o = window.__omniOverlay;
-  if (!o || !o.host.isConnected) {
+  if (o && (o.v !== 4 || !o.host?.isConnected)) {
+    // Left over from an older version of the extension, or from a document that was replaced: start clean.
+    try {
+      o.host?.remove();
+    } catch {}
+    o = null;
+  }
+  let fresh = false;
+  if (!o) {
+    if (op === 'hide' || op === 'shot-hide' || op === 'shot-show' || op === 'where') return false; // nothing to hide yet
+    fresh = true;
+    // An overlay left behind by an earlier copy of the extension (reloaded or updated) would stay on screen.
+    for (const old of document.querySelectorAll('omni-agent-overlay')) old.remove();
     const host = document.createElement('omni-agent-overlay');
-    host.style.cssText = 'all:initial;position:fixed;inset:0;z-index:2147483647;pointer-events:none;';
+    host.style.cssText =
+      'all:initial;position:fixed;inset:0;width:100vw;height:100vh;margin:0;padding:0;border:0;background:transparent;overflow:visible;z-index:2147483647;pointer-events:none;display:block;';
     const root = host.attachShadow({ mode: 'closed' });
+    // A real-looking mouse pointer: arrow, pointing hand (links, buttons), I-beam (text) and grabbing hand.
+    const ARROW =
+      '<svg class="s-arrow" width="24" height="24" viewBox="0 0 24 24" style="left:-3px;top:-2px;transform-origin:3px 2px"><path d="M3 2v16.6l4.3-4 2.9 6.6 2.7-1.2-2.9-6.5H16z" fill="#fff" stroke="#16161a" stroke-width="1.4" stroke-linejoin="round"/></svg>';
+    const HAND =
+      '<svg class="s-hand" width="24" height="24" viewBox="0 0 24 24" style="left:-9.5px;top:-1.5px;transform-origin:9.5px 1.5px"><path d="M7.7 3.3c0-1 .8-1.8 1.8-1.8s1.8.8 1.8 1.8v6.3c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v.6c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v.8c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v6.2c0 2.7-2.1 4.8-4.7 4.8h-3.3c-1.9 0-3.5-1-4.4-2.6L3.7 12.9c-.6-.7-.6-1.7 0-2.3.6-.6 1.6-.6 2.2 0l1.8 1.8z" fill="#fff" stroke="#16161a" stroke-width="1.3" stroke-linejoin="round"/><path d="M11.3 9.6v3.4M14.5 10.2v3.2M17.7 11v3" stroke="#16161a" stroke-width="1.1" stroke-linecap="round"/></svg>';
+    const IBEAM_D = 'M8.6 4.2h1.6c1 0 1.8.8 1.8 1.8v12c0 1-.8 1.8-1.8 1.8H8.6M15.4 4.2h-1.6c-1 0-1.8.8-1.8 1.8v12c0 1 .8 1.8 1.8 1.8h1.6M10 12h4';
+    const IBEAM = `<svg class="s-text" width="24" height="24" viewBox="0 0 24 24" style="left:-12px;top:-12px;transform-origin:12px 12px"><g fill="none" stroke-linecap="round" stroke-linejoin="round"><path d="${IBEAM_D}" stroke="#fff" stroke-width="3.4"/><path d="${IBEAM_D}" stroke="#16161a" stroke-width="1.5"/></g></svg>`;
+    const GRAB =
+      '<svg class="s-grab" width="24" height="24" viewBox="0 0 24 24" style="left:-12px;top:-11px;transform-origin:12px 11px"><path d="M6.4 11.2c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v-.9c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v.3c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v.6c0-.9.7-1.6 1.6-1.6s1.6.7 1.6 1.6v5.6c0 2.7-2.1 4.8-4.7 4.8h-3c-1.8 0-3.3-.9-4.2-2.4l-2.3-3.7c-.5-.8-.3-1.8.5-2.3.7-.4 1.6-.3 2.1.3l.7.8z" fill="#fff" stroke="#16161a" stroke-width="1.3" stroke-linejoin="round"/><path d="M9.6 10.3v2.6M12.8 9.7v3M16 10.3v2.8" stroke="#16161a" stroke-width="1.1" stroke-linecap="round"/></svg>';
     root.innerHTML = `<style>
-      :host{all:initial}
+      :host{all:initial;--acc:#d97757;--acc2:#bc5c3b;--acc-a95:rgba(217,119,87,.95);--acc-a45:rgba(217,119,87,.45);
+        --acc-a28:rgba(217,119,87,.28);--acc-a20:rgba(217,119,87,.2);--acc-a14:rgba(217,119,87,.14)}
+      .ui{position:fixed;inset:0;pointer-events:none}
+      .ui.shot{visibility:hidden}
+      .ui.fade{animation:omni-in .22s ease-out}
+      @keyframes omni-in{from{opacity:0}to{opacity:1}}
       .glow{position:fixed;inset:0;pointer-events:none;opacity:0;transition:opacity .3s,box-shadow .3s;
-        box-shadow:inset 0 0 0 3px rgba(217,119,87,.95),inset 0 0 38px rgba(217,119,87,.45)}
+        box-shadow:inset 0 0 0 3px var(--acc-a95),inset 0 0 38px var(--acc-a45)}
       .glow.on{opacity:1;animation:omni-pulse 2.4s ease-in-out infinite}
       .glow.approval,.glow.handoff{box-shadow:inset 0 0 0 3px rgba(234,179,8,.95),inset 0 0 38px rgba(234,179,8,.45)}
       .glow.paused{box-shadow:inset 0 0 0 3px rgba(59,130,246,.9),inset 0 0 34px rgba(59,130,246,.36);animation:none}
       .glow.done{box-shadow:inset 0 0 0 3px rgba(34,197,94,.9),inset 0 0 30px rgba(34,197,94,.34);animation:none}
       @keyframes omni-pulse{0%,100%{opacity:1}50%{opacity:.76}}
-      .hl{position:fixed;pointer-events:none;opacity:0;border-radius:6px;border:2px solid #d97757;
-        background:rgba(217,119,87,.14);box-shadow:0 0 0 3px rgba(217,119,87,.2);transition:opacity .22s}
+      .hl{position:fixed;pointer-events:none;opacity:0;border-radius:6px;border:2px solid var(--acc);
+        background:var(--acc-a14);box-shadow:0 0 0 3px var(--acc-a20);transition:opacity .22s}
       .hl.on{opacity:1}
       /* Claude-style top-center docked notch */
       .hud{position:fixed;left:50%;top:0;transform:translateX(-50%) translateY(-100%);opacity:0;pointer-events:none;
         max-width:calc(100vw - 24px);flex-wrap:wrap;justify-content:center;
         display:flex;align-items:center;gap:8px;padding:7px 10px 8px 14px;border-radius:0 0 14px 14px;
-        background:linear-gradient(180deg,#d06d4a 0%,#bc5c3b 100%);color:#fff;
+        background:linear-gradient(180deg,var(--acc) 0%,var(--acc2) 100%);color:#fff;
         box-shadow:0 6px 24px rgba(0,0,0,.28),inset 0 -1px 0 rgba(255,255,255,.16);
         font:600 13px/1.2 system-ui,-apple-system,sans-serif;transition:opacity .25s,transform .25s,background .25s}
       .hud.on{opacity:1;transform:translateX(-50%) translateY(0);pointer-events:auto}
+      .hud.on.dodge{opacity:.14;pointer-events:none}
       .hud.approval,.hud.handoff{background:linear-gradient(180deg,#d99b08 0%,#b88005 100%)}
       .hud.paused{background:linear-gradient(180deg,#3b82f6 0%,#2563eb 100%)}
       .hud.done{background:linear-gradient(180deg,#22c55e 0%,#16a34a 100%)}
@@ -2210,22 +2587,26 @@ export function pageOverlay(cmd) {
       /* Claude-style bottom-left live action pill */
       .act{position:fixed;left:16px;bottom:14px;pointer-events:none;opacity:0;transform:translateY(8px);
         max-width:280px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
-        background:rgba(204,104,70,.95);color:#fff;padding:5px 11px;border-radius:8px;
+        background:var(--acc-a95);color:#fff;padding:5px 11px;border-radius:8px;
         box-shadow:0 4px 16px rgba(0,0,0,.22);font:600 12px/1.2 system-ui,-apple-system,sans-serif;
         transition:opacity .2s,transform .2s}
       .act.on{opacity:1;transform:translateY(0)}
-      .cur{position:fixed;left:0;top:0;width:28px;height:28px;pointer-events:none;opacity:0;
-        transition:opacity .22s;will-change:transform;filter:drop-shadow(0 3px 6px rgba(0,0,0,.38))}
+      /* The agent's mouse pointer */
+      .cur{position:fixed;left:0;top:0;width:1px;height:1px;pointer-events:none;opacity:0;transition:opacity .25s ease;will-change:transform}
       .cur.on{opacity:1}
-      .cur svg{transition:transform .12s ease}
-      .cur.press svg{transform:scale(.82)}
-      .tag{position:absolute;left:22px;top:20px;max-width:220px;overflow:hidden;text-overflow:ellipsis;
-        font:600 11.5px/1.2 system-ui,sans-serif;color:#fff;background:#d97757;
-        padding:4px 8px;border-radius:7px;white-space:nowrap;box-shadow:0 3px 10px rgba(0,0,0,.28)}
-      .rip{position:fixed;width:38px;height:38px;margin:-19px 0 0 -19px;border-radius:50%;pointer-events:none;
-        border:2px solid #d97757;background:rgba(217,119,87,.28);animation:rip .55s ease-out forwards}
-      @keyframes rip{from{transform:scale(.3);opacity:1}to{transform:scale(1.7);opacity:0}}
-    </style><div class="glow"></div><div class="hl"></div>
+      .cur.on.dim{opacity:.55}
+      .ptr{position:absolute;left:0;top:0;filter:drop-shadow(0 1px 1.2px rgba(0,0,0,.5)) drop-shadow(0 3px 6px rgba(0,0,0,.2))}
+      .ptr svg{position:absolute;display:none;transition:transform .08s ease-out}
+      .ptr[data-shape="arrow"] .s-arrow,.ptr[data-shape="hand"] .s-hand,.ptr[data-shape="text"] .s-text,.ptr[data-shape="grab"] .s-grab{display:block}
+      .cur.press .ptr svg{transform:scale(.84)}
+      .tag{position:absolute;left:14px;top:21px;max-width:240px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;
+        font:600 11px/1.3 system-ui,-apple-system,"Segoe UI",sans-serif;color:#fff;background:var(--acc);
+        padding:2px 8px;border-radius:9px;box-shadow:0 2px 8px rgba(0,0,0,.25)}
+      .tag.shot{visibility:hidden}
+      .rip{position:fixed;width:26px;height:26px;margin:-13px 0 0 -13px;border-radius:50%;pointer-events:none;
+        border:2px solid var(--acc);background:var(--acc-a20);animation:rip .5s ease-out forwards}
+      @keyframes rip{from{transform:scale(.35);opacity:1}to{transform:scale(1.6);opacity:0}}
+    </style><div class="ui"><div class="glow"></div><div class="hl"></div>
     <div class="hud">
       <svg class="spark" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round">
         <path d="M12 2v20M2 12h20M4.9 4.9l14.2 14.2M19.1 4.9L4.9 19.1"/>
@@ -2240,9 +2621,8 @@ export function pageOverlay(cmd) {
       <button class="hbtn pause" type="button">Pause</button>
       <button class="hbtn stop" type="button"><span class="sq"></span><span class="stop-txt">Stop</span></button>
     </div>
-    <div class="act"></div>
-    <div class="cur"><svg viewBox="0 0 24 24" width="28" height="28">
-      <path d="M3 2l7.5 19 2.6-7.4L20.5 11z" fill="#d97757" stroke="#fff" stroke-width="1.7" stroke-linejoin="round"/></svg><span class="tag">Omni</span></div>`;
+    <div class="act"></div></div>
+    <div class="cur"><div class="ptr" data-shape="arrow">${ARROW}${HAND}${IBEAM}${GRAB}</div><span class="tag">Omni</span></div>`;
     document.documentElement.appendChild(host);
     const hud = root.querySelector('.hud');
     const pauseBtn = root.querySelector('.pause');
@@ -2251,9 +2631,12 @@ export function pageOverlay(cmd) {
     const fbSend = root.querySelector('.fb-send');
     const fbNotice = root.querySelector('.fb-notice');
     const handoffBtn = root.querySelector('.handoff-done');
+    const home = cmd.home && Number.isFinite(cmd.home.x) && Number.isFinite(cmd.home.y) ? cmd.home : null;
     o = window.__omniOverlay = {
+      v: 4,
       host,
       root,
+      ui: root.querySelector('.ui'),
       glow: root.querySelector('.glow'),
       hl: root.querySelector('.hl'),
       hud,
@@ -2270,14 +2653,210 @@ export function pageOverlay(cmd) {
       curTimer: 0,
       hlTimer: 0,
       fbTimer: 0,
+      tagTimer: 0,
+      pressTimer: 0,
+      dodgeTimer: 0,
+      landTimer: 0,
+      fadeTimer: 0,
+      shotTimer: 0,
       animRaf: 0,
       cur: root.querySelector('.cur'),
+      ptr: root.querySelector('.ptr'),
       tag: root.querySelector('.tag'),
       active: false,
+      state: '',
       run: '',
+      agentName: 'Omni',
+      shape: 'arrow',
+      forceShape: '',
       origTitle: null,
-      x: Math.round(innerWidth * 0.5),
-      y: Math.round(innerHeight * 0.35),
+      lastTop: null,
+      placed: !!home,
+      // Where the user last saw the pointer (kept across page loads), else the middle of the page.
+      x: home ? Math.max(0, Math.min(innerWidth - 2, home.x)) : Math.round(innerWidth * 0.5),
+      y: home ? Math.max(0, Math.min(innerHeight - 2, home.y)) : Math.round(innerHeight * 0.35),
+    };
+    o.place = (x, y) => {
+      o.x = x;
+      o.y = y;
+      o.cur.style.transform = `translate(${Math.round(x)}px,${Math.round(y)}px)`;
+    };
+    o.place(o.x, o.y);
+    o.setShape = (sh) => {
+      if (sh && sh !== o.shape) {
+        o.shape = sh;
+        o.ptr.dataset.shape = sh;
+      }
+    };
+    // What a real mouse pointer would look like over the page at (x, y).
+    o.shapeAt = (x, y) => {
+      try {
+        let el = document.elementFromPoint(x, y);
+        for (let i = 0; el && el.shadowRoot && i < 6; i++) {
+          const inner = el.shadowRoot.elementFromPoint(x, y);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        if (!el || el === o.host) return 'arrow';
+        const c = getComputedStyle(el).cursor || 'auto';
+        if (c === 'pointer') return 'hand';
+        if (c === 'text' || c === 'vertical-text') return 'text';
+        if (c === 'grab' || c === 'grabbing' || c === 'move' || c === 'all-scroll') return 'grab';
+        if (c !== 'auto') return 'arrow';
+        if (el.isContentEditable || el.tagName === 'TEXTAREA' || (el.tagName === 'INPUT' && !/^(button|submit|reset|checkbox|radio|range|color|file|image|hidden)$/i.test(el.type || ''))) return 'text';
+        const cr = document.caretRangeFromPoint ? document.caretRangeFromPoint(x, y) : null;
+        const n = cr && cr.startContainer;
+        if (n && n.nodeType === 3 && n.textContent.trim()) {
+          const i = Math.max(0, Math.min(cr.startOffset, n.length - 1));
+          const rg = document.createRange();
+          rg.setStart(n, i);
+          rg.setEnd(n, Math.min(n.length, i + 1));
+          const b = rg.getBoundingClientRect();
+          if (b.width && x >= b.left - 3 && x <= b.right + 3 && y >= b.top - 1 && y <= b.bottom + 1) return 'text';
+        }
+        return 'arrow';
+      } catch {
+        return 'arrow';
+      }
+    };
+    o.setTag = (txt, ms = 2600) => {
+      clearTimeout(o.tagTimer);
+      o.tag.textContent = txt ? String(txt).slice(0, 90) : o.agentName || 'Omni';
+      o.tag.dataset.act = txt ? '1' : '';
+      if (txt && ms) {
+        o.tagTimer = setTimeout(() => {
+          o.tag.textContent = o.agentName || 'Omni';
+          o.tag.dataset.act = '';
+        }, ms);
+      }
+    };
+    o.setAccent = (hex) => {
+      const m = /^#?([0-9a-f]{6})$/i.exec(String(hex || ''));
+      if (!m) return;
+      const n = parseInt(m[1], 16);
+      const r = n >> 16;
+      const g = (n >> 8) & 255;
+      const b = n & 255;
+      const st = o.host.style;
+      st.setProperty('--acc', `rgb(${r},${g},${b})`);
+      st.setProperty('--acc2', `rgb(${Math.round(r * 0.86)},${Math.round(g * 0.86)},${Math.round(b * 0.86)})`);
+      for (const a of [95, 45, 28, 20, 14]) st.setProperty('--acc-a' + a, `rgba(${r},${g},${b},${a / 100})`);
+    };
+    // While a run is working here the pointer stays put and visible (dimmed while it waits for the user);
+    // otherwise it shows after an action and fades out a few seconds later.
+    o.life = (acted) => {
+      clearTimeout(o.curTimer);
+      const waiting = o.state === 'paused' || o.state === 'handoff' || o.state === 'approval';
+      if (o.active) {
+        o.cur.classList.add('on');
+        o.cur.classList.toggle('dim', waiting);
+        return;
+      }
+      if (!acted) return;
+      o.cur.classList.add('on');
+      o.cur.classList.remove('dim');
+      o.glow.classList.add('on');
+      o.curTimer = setTimeout(() => {
+        if (o.active) return;
+        o.cur.classList.remove('on');
+        o.glow.classList.remove('on');
+      }, 6000);
+    };
+    o.land = (tx, ty) => {
+      o.animRaf = 0;
+      o.place(tx, ty);
+      o.setShape(o.forceShape || o.shapeAt(tx, ty));
+    };
+    // Same curve and timing as the real (debugger) pointer that the extension moves at the same time.
+    o.glide = (fx, fy, tx, ty, dur, bend) => {
+      if (o.animRaf) cancelAnimationFrame(o.animRaf);
+      o.animRaf = 0;
+      clearTimeout(o.landTimer);
+      if (document.hidden || !(dur > 0)) return o.land(tx, ty);
+      const dx = tx - fx;
+      const dy = ty - fy;
+      const mx = (fx + tx) / 2 - bend * dy;
+      const my = (fy + ty) / 2 + bend * dx;
+      const t0 = performance.now();
+      let n = 0;
+      const step = (now) => {
+        const p = Math.min(1, (now - t0) / dur);
+        const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+        const cx = (1 - e) * (1 - e) * fx + 2 * (1 - e) * e * mx + e * e * tx;
+        const cy = (1 - e) * (1 - e) * fy + 2 * (1 - e) * e * my + e * e * ty;
+        o.place(cx, cy);
+        if (!o.forceShape && ++n % 4 === 0) o.setShape(o.shapeAt(cx, cy));
+        if (p < 1) o.animRaf = requestAnimationFrame(step);
+        else o.land(tx, ty);
+      };
+      o.animRaf = requestAnimationFrame(step);
+      // A tab in the background gets no animation frames: land on the target anyway.
+      o.landTimer = setTimeout(() => {
+        if (!o.animRaf) return;
+        cancelAnimationFrame(o.animRaf);
+        o.land(tx, ty);
+      }, dur + 250);
+    };
+    o.press = (x, y) => {
+      o.cur.classList.add('press');
+      clearTimeout(o.pressTimer);
+      o.pressTimer = setTimeout(() => o.cur.classList.remove('press'), 170);
+      const r = document.createElement('div');
+      r.className = 'rip';
+      r.style.left = x + 'px';
+      r.style.top = y + 'px';
+      o.root.appendChild(r);
+      setTimeout(() => r.remove(), 560);
+    };
+    // The notch fades out of the way (and lets clicks through) when the agent works right under it.
+    o.dodge = (x, y) => {
+      if (!o.hud.classList.contains('on')) return;
+      const b = o.hud.getBoundingClientRect();
+      if (x >= b.left - 28 && x <= b.right + 28 && y >= b.top - 8 && y <= b.bottom + 28) {
+        o.hud.classList.add('dodge');
+        clearTimeout(o.dodgeTimer);
+        o.dodgeTimer = setTimeout(() => o.hud.classList.remove('dodge'), 3200);
+      }
+    };
+    // Modal <dialog>s and fullscreen elements sit in the top layer, above any z-index: join it after them.
+    o.raise = () => {
+      try {
+        if (typeof o.host.showPopover !== 'function') return;
+        const top = document.fullscreenElement || document.querySelector('dialog:modal');
+        const open = o.host.matches(':popover-open');
+        if (!top || (open && o.lastTop === top)) return;
+        if (!o.host.hasAttribute('popover')) o.host.setAttribute('popover', 'manual');
+        if (open) o.host.hidePopover();
+        o.host.showPopover();
+        o.lastTop = top;
+      } catch {}
+    };
+    o.setTabMark = (mark) => {
+      try {
+        const strip = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+        if (mark) {
+          if (o.origTitle === null) o.origTitle = strip(document.title);
+          const clean = strip(document.title);
+          if (!document.title.startsWith(mark + ' ')) document.title = mark + ' ' + clean;
+        } else if (o.origTitle !== null) {
+          document.title = strip(document.title);
+          o.origTitle = null;
+        }
+      } catch {}
+    };
+    o.applyState = (st) => {
+      const cls = st === 'approval' ? ' approval' : st === 'handoff' ? ' handoff' : st === 'paused' ? ' paused' : st === 'done' ? ' done' : '';
+      const dodging = o.hud.classList.contains('dodge');
+      o.glow.className = 'glow on' + cls;
+      o.hud.className = 'hud on' + cls + (dodging ? ' dodge' : '');
+      o.setTabMark(st === 'approval' || st === 'handoff' ? '🟡' : st === 'paused' ? '⏸' : '🟠');
+    };
+    o.quiet = () => {
+      o.glow.className = 'glow';
+      o.hud.className = 'hud';
+      o.act.classList.remove('on');
+      o.act.textContent = '';
+      o.setTabMark(null);
     };
     o.cur.style.transform = `translate(${o.x}px,${o.y}px)`;
     const showNotice = (txt) => {
@@ -2339,25 +2918,63 @@ export function pageOverlay(cmd) {
       } catch {}
     });
   }
-  const setTabMark = (mark) => {
-    try {
-      const strip = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
-      if (mark) {
-        if (o.origTitle === null) o.origTitle = strip(document.title);
-        const clean = strip(document.title);
-        if (!document.title.startsWith(mark + ' ')) document.title = mark + ' ' + clean;
-      } else if (o.origTitle !== null) {
-        document.title = strip(document.title);
-        o.origTitle = null;
-      }
-    } catch {}
-  };
-  if (cmd.op === 'hide') {
+  const pos = (extra) => Object.assign({ fresh, x: Math.round(o.x), y: Math.round(o.y), on: o.cur.classList.contains('on'), shape: o.shape }, extra || {});
+
+  // Screenshots: hide the border, notch, labels and highlights for a moment, but never the pointer itself
+  // (it would blink on every step); the agent is told the pointer in the image is its own.
+  if (op === 'shot-hide') {
+    o.ui.classList.add('shot');
+    o.tag.classList.add('shot');
+    o.hl.classList.remove('on');
+    for (const r of o.root.querySelectorAll('.rip')) r.remove();
+    clearTimeout(o.shotTimer);
+    o.shotTimer = setTimeout(() => {
+      o.ui.classList.remove('shot');
+      o.tag.classList.remove('shot');
+    }, 4000);
+    const info = pos();
+    if (cmd.wait === false) return info;
+    return new Promise((res) => {
+      let done = false;
+      const fin = () => {
+        if (done) return;
+        done = true;
+        res(info);
+      };
+      requestAnimationFrame(() => requestAnimationFrame(fin));
+      setTimeout(fin, 120);
+    });
+  }
+  if (op === 'shot-show') {
+    clearTimeout(o.shotTimer);
+    o.tag.classList.remove('shot');
+    if (o.ui.classList.contains('shot')) {
+      o.ui.classList.remove('shot');
+      o.ui.classList.remove('fade');
+      void o.ui.offsetWidth;
+      o.ui.classList.add('fade');
+      clearTimeout(o.fadeTimer);
+      o.fadeTimer = setTimeout(() => o.ui.classList.remove('fade'), 300);
+    }
+    return pos();
+  }
+  if (op === 'where') return pos();
+  if (op === 'hide') {
     o.host.style.visibility = 'hidden';
     return true;
   }
   o.host.style.visibility = 'visible';
+  o.raise();
+  if (!o.placed && cmd.home && Number.isFinite(cmd.home.x) && Number.isFinite(cmd.home.y)) {
+    o.placed = true;
+    o.place(Math.max(0, Math.min(innerWidth - 2, cmd.home.x)), Math.max(0, Math.min(innerHeight - 2, cmd.home.y)));
+  }
   if (cmd.run) o.run = cmd.run;
+  if (cmd.accent) o.setAccent(cmd.accent);
+  if (cmd.agent) {
+    o.agentName = String(cmd.agent).slice(0, 40);
+    if (!o.tag.dataset.act) o.tag.textContent = o.agentName;
+  }
   if (cmd.stopLabel) o.stopTxt.textContent = cmd.stopLabel;
   if (cmd.pauseLabel) o.pauseBtn.textContent = cmd.pauseLabel;
   if (cmd.feedbackPlaceholder) o.fbIn.placeholder = cmd.feedbackPlaceholder;
@@ -2365,70 +2982,85 @@ export function pageOverlay(cmd) {
   if (cmd.resumeLabel) o.handoffBtn.textContent = cmd.resumeLabel;
   if (cmd.feedbackNotice?.text && o.showNotice) o.showNotice(cmd.feedbackNotice.text);
   const hasObstacles = Array.isArray(cmd.obstacles) && cmd.obstacles.length > 0;
-  if (cmd.handoffLabel && (cmd.state === 'handoff' || hasObstacles)) {
-    o.title.textContent = cmd.handoffLabel;
-    if (!cmd.action && !o.cur.classList.contains('on')) o.tag.textContent = cmd.handoffLabel.slice(0, 28);
-  } else if (cmd.label) {
-    o.title.textContent = cmd.label;
-    if (!cmd.action && !o.cur.classList.contains('on')) o.tag.textContent = cmd.label.slice(0, 28);
-  }
-  if (cmd.action !== undefined) {
-    // Only let step-only sync updates fill .act if it isn't already showing a specific tool action.
-    if (!cmd.softAction || !o.act.textContent) {
+  if (cmd.handoffLabel && (cmd.state === 'handoff' || hasObstacles)) o.title.textContent = cmd.handoffLabel;
+  else if (cmd.label) o.title.textContent = cmd.label;
+  const live = (st) => !!st && st !== 'idle' && st !== 'done';
+
+  if (op === 'show' || op === 'sync') {
+    if (cmd.action !== undefined && (!cmd.softAction || !o.act.textContent)) {
       o.act.textContent = cmd.action || '';
       o.act.classList.toggle('on', !!cmd.action);
     }
-    if (!cmd.softAction && cmd.action) {
-      o.tag.textContent = String(cmd.action).slice(0, 34);
+    const st = cmd.state || (hasObstacles ? 'handoff' : '');
+    if (live(st)) {
+      o.active = true;
+      o.state = st;
+      o.applyState(st);
+      o.life(false);
     }
+    return pos();
   }
-  if (cmd.op === 'show' || cmd.op === 'sync') {
-    if (cmd.state || hasObstacles) {
-      const st = cmd.state || (hasObstacles ? 'handoff' : 'running');
-      const cls = st === 'approval' ? ' approval' : st === 'handoff' ? ' handoff' : st === 'paused' ? ' paused' : st === 'done' ? ' done' : '';
-      o.glow.className = 'glow on' + cls;
-      o.hud.className = 'hud on' + cls;
-      setTabMark(st === 'approval' || st === 'handoff' ? '🟡' : st === 'paused' ? '⏸' : '🟠');
-    }
-    return true;
-  }
-
-  if (cmd.op === 'start' || cmd.op === 'state') {
+  if (op === 'start' || op === 'state') {
     clearTimeout(o.timer);
+    if (cmd.state === 'idle' || cmd.state === 'done') {
+      // Between tasks: nothing working here.
+      o.active = false;
+      o.state = '';
+      o.quiet();
+      o.cur.classList.remove('on');
+      return pos();
+    }
     o.active = true;
-    const st = cmd.state || (hasObstacles ? 'handoff' : 'running');
-    const cls = st === 'approval' ? ' approval' : st === 'handoff' ? ' handoff' : st === 'paused' ? ' paused' : st === 'done' ? ' done' : '';
-    o.glow.className = 'glow on' + cls;
-    o.hud.className = 'hud on' + cls;
-    setTabMark(st === 'approval' || st === 'handoff' ? '🟡' : st === 'paused' ? '⏸' : '🟠');
-    return true;
+    o.state = cmd.state || (hasObstacles ? 'handoff' : 'running');
+    o.applyState(o.state);
+    if (cmd.action !== undefined && (!cmd.softAction || !o.act.textContent || /^\S+ \d+$/.test(o.act.textContent))) {
+      o.act.textContent = cmd.action || '';
+      o.act.classList.toggle('on', !!cmd.action);
+    }
+    o.life(false);
+    return pos();
   }
-  if (cmd.op === 'stop') {
+  if (op === 'stop') {
     o.active = false;
+    o.state = '';
     clearTimeout(o.timer);
     clearTimeout(o.curTimer);
     clearTimeout(o.hlTimer);
-    o.cur.classList.remove('on');
     o.hl.classList.remove('on');
     o.act.classList.remove('on');
     o.act.textContent = '';
-    setTabMark(null);
+    o.setTabMark(null);
     if (cmd.silent) {
-      o.glow.className = 'glow';
-      o.hud.className = 'hud';
-      return true;
+      o.quiet();
+      o.cur.classList.remove('on');
+      return pos();
     }
     o.glow.className = 'glow on done';
     o.hud.className = 'hud on done';
     o.timer = setTimeout(() => {
       if (o.active) return;
-      o.glow.className = 'glow';
-      o.hud.className = 'hud';
+      o.quiet();
+      o.cur.classList.remove('on');
     }, 1800);
-    return true;
+    return pos();
   }
 
-  o.glow.classList.add('on');
+  // Actions: keep the page in step with the run that owns this tab (a page that just loaded has no state yet).
+  if (typeof cmd.active === 'boolean') {
+    if (cmd.active && (!o.active || (live(cmd.state) && cmd.state !== o.state))) {
+      o.active = true;
+      o.state = cmd.state || 'running';
+      o.applyState(o.state);
+    } else if (!cmd.active && o.active) {
+      o.active = false;
+      o.state = '';
+      o.quiet();
+    }
+  }
+  if (cmd.action !== undefined && cmd.action) {
+    o.act.textContent = cmd.action;
+    o.act.classList.add('on');
+  }
   if (cmd.rect && cmd.rect.width > 0 && cmd.rect.height > 0) {
     o.hl.style.left = Math.max(0, cmd.rect.left - 3) + 'px';
     o.hl.style.top = Math.max(0, cmd.rect.top - 3) + 'px';
@@ -2438,59 +3070,38 @@ export function pageOverlay(cmd) {
     clearTimeout(o.hlTimer);
     o.hlTimer = setTimeout(() => o.hl.classList.remove('on'), 900);
   }
-  if (cmd.op === 'move' || cmd.op === 'click') {
-    o.cur.classList.add('on');
-    if (o.animRaf) cancelAnimationFrame(o.animRaf);
-    const sx = o.x;
-    const sy = o.y;
+  if ('shape' in cmd) o.forceShape = cmd.shape || '';
+  if (op === 'glide' || op === 'move' || op === 'click') {
+    o.placed = true;
     const tx = Number(cmd.x) || 0;
     const ty = Number(cmd.y) || 0;
-    const dist = Math.hypot(tx - sx, ty - sy);
-    const dur = Math.max(160, Math.min(380, Math.round(dist * 0.65)));
-    // Subtle curved Bezier midpoint so the mouse visibly glides like a human hand.
-    const bend = (Math.random() > 0.5 ? 1 : -1) * Math.min(48, dist * 0.16);
-    const mx = (sx + tx) / 2 - (dist > 1 ? ((ty - sy) / dist) * bend : 0);
-    const my = (sy + ty) / 2 + (dist > 1 ? ((tx - sx) / dist) * bend : 0);
-    const t0 = performance.now();
-    const stepAnim = (now) => {
-      const p = Math.min(1, (now - t0) / dur);
-      const e = p < 0.5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
-      const cx = (1 - e) * (1 - e) * sx + 2 * (1 - e) * e * mx + e * e * tx;
-      const cy = (1 - e) * (1 - e) * sy + 2 * (1 - e) * e * my + e * e * ty;
-      o.cur.style.transform = `translate(${Math.round(cx)}px,${Math.round(cy)}px)`;
-      o.x = cx;
-      o.y = cy;
-      if (p < 1) {
-        o.animRaf = requestAnimationFrame(stepAnim);
-      } else {
-        o.animRaf = 0;
-        o.x = tx;
-        o.y = ty;
-        o.cur.style.transform = `translate(${tx}px,${ty}px)`;
-        if (cmd.op === 'click') {
-          o.cur.classList.add('press');
-          setTimeout(() => o.cur.classList.remove('press'), 160);
-          const r = document.createElement('div');
-          r.className = 'rip';
-          r.style.left = tx + 'px';
-          r.style.top = ty + 'px';
-          o.root.appendChild(r);
-          setTimeout(() => r.remove(), 600);
-        }
-      }
-    };
-    o.animRaf = requestAnimationFrame(stepAnim);
-  } else if (cmd.op === 'pulse') {
+    const fx = o.x;
+    const fy = o.y;
+    const dist = Math.hypot(tx - fx, ty - fy);
+    let dur = Number.isFinite(cmd.dur) && cmd.dur >= 0 ? cmd.dur : dist < 3 ? 0 : cmd.human === false ? 140 : Math.round(Math.max(200, Math.min(720, 130 + dist * 0.75)));
+    if (Number.isFinite(cmd.minDur)) dur = Math.max(dur, cmd.minDur);
     o.cur.classList.add('on');
+    if (cmd.action) o.setTag(cmd.action, Math.max(2600, dur + 1800));
+    o.dodge(tx, ty);
+    o.glide(fx, fy, tx, ty, dur, Number.isFinite(cmd.bend) ? cmd.bend : (Math.random() - 0.5) * 0.4);
+    if (op === 'click') setTimeout(() => o.press(tx, ty), dur);
+    o.life(true);
+    return pos({ fx: Math.round(fx), fy: Math.round(fy), dur });
   }
-  clearTimeout(o.curTimer);
-  if (!o.active) {
-    o.curTimer = setTimeout(() => {
-      o.cur.classList.remove('on');
-      o.glow.classList.remove('on');
-    }, 5000);
+  if (op === 'press') {
+    const x = Number.isFinite(cmd.x) ? cmd.x : o.x;
+    const y = Number.isFinite(cmd.y) ? cmd.y : o.y;
+    o.cur.classList.add('on');
+    o.dodge(x, y);
+    o.press(x, y);
+    o.life(true);
+    return pos();
   }
-  return true;
+  // 'pulse': the pointer stays where it is and says what the agent is doing (reading, typing, waiting…).
+  if (cmd.action) o.setTag(cmd.action, cmd.tagMs || 2600);
+  if ('shape' in cmd) o.setShape(o.forceShape || o.shapeAt(o.x, o.y));
+  o.life(true);
+  return pos();
 }
 
 let cursorPref = { at: 0, on: true };
@@ -2535,19 +3146,74 @@ async function syncOverlay(key, r, op = 'start', targetTabId = r?.tabId, silent 
         stopLabel: t('hud.stop'),
         pauseLabel: st === 'paused' ? t('hud.resume') : t('hud.pause'),
         silent,
+        agent,
+        accent: ACCENT_HEX[r?.color] || ACCENT_HEX.orange,
+        home: lastPointer.get(targetTabId) || null,
       },
     ]);
   } catch {}
 }
 
-// Animate the visible cursor to (x, y) with optional element highlight & live HUD action text.
-async function showCursor(tabId, op, x, y, extra = {}) {
-  if (!(await cursorEnabled())) return;
-  try {
-    await inPage(tabId, pageOverlay, [{ op, x, y, rect: extra.rect, action: extra.action }]);
-    if (op === 'move' || op === 'click') await sleep(390);
-  } catch {}
+// What the page overlay needs to look right on its own: whose run owns the tab, its colour and state, and
+// where the pointer was (so on a page that just loaded it shows up in the same place, not in the middle).
+function overlayCtx(tabId) {
+  const c = { home: lastPointer.get(tabId) || null };
+  const hit = runForTab(tabId);
+  if (hit) {
+    const [key, r] = hit;
+    c.run = key;
+    c.agent = r.agentName || 'Omni';
+    c.accent = ACCENT_HEX[r.color] || ACCENT_HEX.orange;
+    c.active = isLive(r);
+    c.state = r.state || 'running';
+  }
+  return c;
 }
+
+async function overlayCmd(tabId, cmd) {
+  if (!Number.isInteger(tabId) || !(await cursorEnabled())) return null;
+  const c = overlayCtx(tabId);
+  let res = null;
+  try {
+    res = await inPage(tabId, pageOverlay, [{ ...c, ...cmd }]);
+  } catch {
+    return null;
+  }
+  if (!res || typeof res !== 'object') return null;
+  // A page that just loaded got a bare overlay: fill in the notch (labels, buttons) for the run working here.
+  if (res.fresh && c.run && c.active) {
+    const r = runs.get(c.run);
+    if (r) syncOverlay(c.run, r, 'state', tabId).catch(() => {});
+  }
+  return res;
+}
+
+// The pointer glides to (x, y) on its own, without real mouse events (for actions done by script).
+async function showCursor(tabId, op, x, y, extra = {}) {
+  return overlayCmd(tabId, { op, x, y, rect: extra.rect, action: extra.action, shape: extra.shape || '', human: await humanPace() });
+}
+
+// The pointer stays where it is and says what the agent is doing (reading, typing, waiting…).
+function cursorPulse(tabId, action, extra = {}) {
+  overlayCmd(tabId, { op: 'pulse', action, ...extra }).catch(() => {});
+}
+
+function pressVisual(tabId, x, y) {
+  overlayCmd(tabId, { op: 'press', x, y }).catch(() => {});
+}
+
+// Screenshots leave out Omni's border, notch and labels but keep the pointer (hiding it would make it blink
+// on every step; the agent is told it is its own). Returns where the pointer is, if it is shown.
+async function overlayShotHide(tabId) {
+  const res = await Promise.race([inPage(tabId, pageOverlay, [{ op: 'shot-hide' }]).catch(() => null), sleep(800).then(() => null)]);
+  return res && typeof res === 'object' ? res : null;
+}
+
+function overlayShotShow(tabId) {
+  inPage(tabId, pageOverlay, [{ op: 'shot-show' }]).catch(() => {});
+}
+
+const POINTER_NOTE = ' The white mouse pointer in the image is your own (Omni draws it where you last acted); it is not part of the page.';
 
 // ---------------------------------------------------------------- coordinates
 
@@ -2904,16 +3570,15 @@ async function captureTab(tab, opts = {}) {
   assertNoDialog(tab.id);
   const { bg } = await workspacePrefs();
   let dataUrl;
+  let shotCursor = null;
   if (!tab.active && bg) {
     // Background tab: capture through the debugger, without switching the user's tab.
     await attach(tab.id);
     await cdp(tab.id, 'Page.setWebLifecycleState', { state: 'active' }).catch(() => {});
     await cdp(tab.id, 'Emulation.setFocusEmulationEnabled', { enabled: true }).catch(() => {});
     assertNoDialog(tab.id);
-    const hid = await Promise.race([
-      inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false),
-      sleep(800).then(() => false),
-    ]);
+    const hid = await overlayShotHide(tab.id);
+    if (hid?.on) shotCursor = { x: hid.x, y: hid.y };
     try {
       // Flush layout and wake compositor frame (bounded by 80ms timeout if rAF is throttled).
       await Promise.race([
@@ -2955,7 +3620,7 @@ async function captureTab(tab, opts = {}) {
         }
       }
     } finally {
-      if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
+      overlayShotShow(tab.id);
     }
   } else {
     if (!tab.active) {
@@ -2965,15 +3630,13 @@ async function captureTab(tab, opts = {}) {
     const wait = 550 - (Date.now() - lastCapture); // Chrome limits captureVisibleTab to ~2/s
     if (wait > 0) await sleep(wait);
     lastCapture = Date.now();
-    // Keep the agent cursor/glow out of what the model sees.
-    const hid = await Promise.race([
-      inPage(tab.id, pageOverlay, [{ op: 'hide' }]).catch(() => false),
-      sleep(800).then(() => false),
-    ]);
+    // Keep the border, notch and labels out of what the model sees (the pointer stays: see POINTER_NOTE).
+    const hid = await overlayShotHide(tab.id);
+    if (hid?.on) shotCursor = { x: hid.x, y: hid.y };
     try {
       dataUrl = await chrome.tabs.captureVisibleTab(tab.windowId, { format: 'jpeg', quality: 72 });
     } finally {
-      if (hid) inPage(tab.id, pageOverlay, [{ op: 'show' }]).catch(() => {});
+      overlayShotShow(tab.id);
     }
   }
   let css = null;
@@ -3015,8 +3678,8 @@ async function captureTab(tab, opts = {}) {
   const cssW = css ? css.w : bmp.width;
   const cssH = css ? css.h : bmp.height;
   // Remember what the model saw (scroll position + URL) so later coordinate actions can be checked against it.
-  lastShot.set(tab.id, { imgW: w, imgH: h, cssW, cssH, sx: css?.sx ?? null, sy: css?.sy ?? null, url: css?.url || tab.url || '', at: Date.now(), thumb });
-  return { data: btoa(bin), w, h, legend, thumb };
+  lastShot.set(tab.id, { imgW: w, imgH: h, cssW, cssH, sx: css?.sx ?? null, sy: css?.sy ?? null, url: css?.url || tab.url || '', at: Date.now(), thumb, cursor: shotCursor });
+  return { data: btoa(bin), w, h, legend, thumb, cursor: shotCursor };
 }
 
 // ---------------------------------------------------------------- SPA settle & obstacles
@@ -3244,7 +3907,7 @@ const impl = {
     return {
       content: [
         { type: 'image', mediaType: 'image/jpeg', data: shot.data },
-        { type: 'text', text: `Screenshot of tab ${tab.id} (${tab.title || ''} — ${tab.url}), ${shot.w}x${shot.h}px. Use these pixel coordinates for click/hover/scroll.${shot.legend ? '\n' + shot.legend : ''}` },
+        { type: 'text', text: `Screenshot of tab ${tab.id} (${cleanTitle(tab.title)} — ${tab.url}), ${shot.w}x${shot.h}px. Use these pixel coordinates for click/hover/scroll.${shot.cursor ? POINTER_NOTE : ''}${shot.legend ? '\n' + shot.legend : ''}` },
       ],
     };
   },
@@ -3257,19 +3920,18 @@ const impl = {
     const button = input.button || 'left';
     const clickCount = Math.min(Math.max(input.click_count || 1, 1), 3);
     const modifiers = parseModifiers(input.modifiers);
-    await showCursor(tab.id, 'click', p.x, p.y, { rect: p.rect, action: p.name ? `${t('tool.click')}: ${p.name.slice(0, 28)}` : t('tool.click') });
+    const clickVis = (pt) => ({ rect: pt.rect, action: pt.name ? `${t('tool.click')}: ${pt.name.slice(0, 28)}` : t('tool.click') });
     let reaimed = false;
     try {
       // Travel first, then check the target is still under the pointer, then press.
       await attach(tab.id);
-      await moveTo(tab.id, p.x, p.y, modifiers);
+      await moveTo(tab.id, p.x, p.y, modifiers, clickVis(p));
       const aim = await aimCheck(tab, input, p, ctx);
       if (aim.abort) return aim.abort;
       if (aim.p) {
         p = aim.p;
         reaimed = true;
-        await showCursor(tab.id, 'click', p.x, p.y, { rect: p.rect, action: p.name ? `${t('tool.click')}: ${p.name.slice(0, 28)}` : t('tool.click') });
-        await moveTo(tab.id, p.x, p.y, modifiers);
+        await moveTo(tab.id, p.x, p.y, modifiers, clickVis(p));
       }
       await trustedClick(tab.id, p.x, p.y, { button, clickCount, modifiers, moved: true });
     } catch (e) {
@@ -3277,6 +3939,9 @@ const impl = {
         const d = sessions.get(tab.id).dialog;
         return text(`Clicked${p.name ? ` "${p.name}"` : ''} at (${p.x}, ${p.y}). [DIALOG OPENED: ${d.type} "${d.message}". Call dialog({action:"accept"}) or dialog({action:"dismiss"}) first.]`);
       }
+      // No debugger here (DevTools open, or another extension has it): click by script, and still show it.
+      const g = await showCursor(tab.id, 'click', p.x, p.y, clickVis(p));
+      if (g?.dur) await sleep(Math.min(720, g.dur + 60));
       const ok = await inPage(tab.id, pageFallbackClick, [p.localRef || null, p.frameX ?? p.x, p.frameY ?? p.y], 'ISOLATED', p.frameId || 0);
       if (!ok) throw e;
     }
@@ -3300,9 +3965,8 @@ const impl = {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
     const p = await targetPoint(tab, input);
-    await showCursor(tab.id, 'move', p.x, p.y, { rect: p.rect, action: p.name ? `${t('tool.hover')}: ${p.name.slice(0, 28)}` : t('tool.hover') });
     await attach(tab.id);
-    await moveTo(tab.id, p.x, p.y);
+    await moveTo(tab.id, p.x, p.y, 0, { rect: p.rect, action: p.name ? `${t('tool.hover')}: ${p.name.slice(0, 28)}` : t('tool.hover') });
     await sleep(250);
     return text(`Hovering at (${p.x}, ${p.y}).`);
   },
@@ -3314,18 +3978,20 @@ const impl = {
     if (input.ref) {
       const p = await targetPoint(tab, input);
       targetFrameId = p.frameId || 0;
-      await showCursor(tab.id, 'click', p.x, p.y, { rect: p.rect, action: `${t('tool.type')}: "${String(input.text || '').slice(0, 20)}"` });
+      const vis = { rect: p.rect, action: `${t('tool.type')}: "${String(input.text || '').slice(0, 20)}"` };
       try {
-        await trustedClick(tab.id, p.x, p.y);
-      } catch {}
+        await trustedClick(tab.id, p.x, p.y, { vis });
+      } catch {
+        await showCursor(tab.id, 'click', p.x, p.y, vis);
+      }
       const f = await inPage(tab.id, pageFocusRef, [p.localRef, !!input.clear], 'ISOLATED', targetFrameId);
       if (f?.error) throw new Error(/not found or stale/.test(f.error) ? `Ref ${input.ref} not found or stale.${await staleRefHint(tab, input.ref)}` : f.error.replace(p.localRef, input.ref));
     } else if (input.clear) {
-      await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.type') });
+      cursorPulse(tab.id, t('tool.type'));
       await attach(tab.id);
       await pressCombo(tab.id, 'ctrl+a');
     } else {
-      await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.type') });
+      cursorPulse(tab.id, t('tool.type'));
     }
     try {
       await attach(tab.id);
@@ -3341,7 +4007,7 @@ const impl = {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
     const beforeUrl = tab.url;
-    await showCursor(tab.id, 'pulse', 0, 0, { action: `${t('tool.key')}: ${input.keys}` });
+    cursorPulse(tab.id, `${t('tool.key')}: ${input.keys}`);
     await attach(tab.id);
     const seq = String(input.keys).trim().split(/\s+/).filter(Boolean);
     const times = Math.min(Math.max(input.repeat || 1, 1), 50);
@@ -3378,7 +4044,11 @@ const impl = {
     const beforeUrl = tab.url;
     const entry = resolveRefEntry(tab.id, input.ref);
     const at = await targetPoint(tab, { ref: input.ref }).catch(() => null);
-    if (at && !at.error) await showCursor(tab.id, 'click', at.x, at.y, { rect: at.rect, action: at.name ? `${t('tool.form_input')}: ${at.name.slice(0, 24)}` : t('tool.form_input') });
+    if (at && !at.error) {
+      // The value is set by script, so only the pointer moves (no real mouse events that could open hover menus).
+      await moveTo(tab.id, at.x, at.y, 0, { rect: at.rect, action: at.name ? `${t('tool.form_input')}: ${at.name.slice(0, 24)}` : t('tool.form_input'), visualOnly: true });
+      pressVisual(tab.id, at.x, at.y);
+    }
     const r = await inPage(tab.id, pageSetValue, [entry.localRef, input.value], 'ISOLATED', entry.frameId);
     if (r?.error) throw new Error(/not found or stale/.test(r.error) ? `Ref ${input.ref} not found or stale.${await staleRefHint(tab, input.ref)}` : r.error.replace(entry.localRef, input.ref));
     await waitForDomSettle(tab.id, { quietMs: 120, maxMs: 800 });
@@ -3409,12 +4079,12 @@ const impl = {
     const fx = p.frameX ?? p.x;
     const fy = p.frameY ?? p.y;
     const dirArrow = dir === 'up' ? '↑' : dir === 'down' ? '↓' : dir === 'left' ? '←' : '→';
-    await showCursor(tab.id, 'move', p.x, p.y, { action: `${t('tool.scroll')} ${dirArrow}` });
+    const scrollVis = { action: `${t('tool.scroll')} ${dirArrow}` };
     const before = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
     let after = null;
     try {
       await attach(tab.id);
-      await moveTo(tab.id, p.x, p.y);
+      await moveTo(tab.id, p.x, p.y, 0, scrollVis);
       const wheel = (ddx, ddy) => Promise.race([mouse(tab.id, 'mouseWheel', p.x, p.y, { deltaX: ddx, deltaY: ddy }).catch(() => {}), sleep(400)]);
       if (await humanPace()) {
         // Several wheel notches instead of one jump.
@@ -3432,6 +4102,7 @@ const impl = {
         after = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
       }
     } catch {
+      showCursor(tab.id, 'move', p.x, p.y, scrollVis).catch(() => {});
       await inPage(tab.id, pageScrollFallback, [dx, dy, fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
       await sleep(150);
       after = await inPage(tab.id, pageScrollPos, [fx, fy, p.localRef], 'ISOLATED', fid).catch(() => null);
@@ -3469,14 +4140,16 @@ const impl = {
       const obstacles = await detectObstacles(tab.id, ctx);
       const banner = formatHandoffBanner(obstacles);
       const routeNote = beforeUrl && t.url !== beforeUrl && ['back', 'forward'].includes(u) ? `\nRoute changed: ${beforeUrl} -> ${t.url}` : '';
-      return text(`Now at: ${t.title || ''}\n${t.url}${routeNote}${banner ? '\n\n' + banner : ''}`);
+      return text(`Now at: ${cleanTitle(t.title)}\n${t.url}${routeNote}${banner ? '\n\n' + banner : ''}`);
     }
-    return text(`Now at: ${t.title || ''}\n${t.url}`);
+    return text(`Now at: ${cleanTitle(t.title)}\n${t.url}`);
   },
 
   async tabs_list(_input, ctx) {
     await loadRuns();
-    const mine = ctx?.run ? runs.get(ctx.run)?.tabId : undefined;
+    const myRun = ctx?.run ? runs.get(ctx.run) : null;
+    const mine = myRun?.tabId;
+    const myTabs = myRun ? runTabs(myRun) : [];
     const tabs = await chrome.tabs.query({ windowType: 'normal' });
     const groupMap = new Map();
     if (chrome.tabGroups) {
@@ -3492,9 +4165,13 @@ const impl = {
         t.audible ? 'audible' : '',
       ].filter(Boolean);
       const extra = flags.length ? ` (${flags.join(', ')})` : '';
-      return `${t.id === mine ? '>' : t.active ? '*' : ' '} ${t.id}  [win ${t.windowId}]${extra}  ${t.title || '(untitled)'} — ${t.url}`;
+      const mark = t.id === mine ? '>' : myTabs.includes(t.id) ? '+' : t.active ? '*' : ' ';
+      const seen = t.active && t.id !== mine && myTabs.includes(t.id) ? ' (the user is looking at it)' : t.active && t.id === mine ? ' (the user is looking at it)' : '';
+      return `${mark} ${t.id}  [win ${t.windowId}]${extra}${seen}  ${String(t.title || '(untitled)').replace(/^(?:🟠|🟡|⏸)\s+/, '')} — ${t.url}`;
     });
-    const legend = mine !== undefined ? '\n\n> = your working tab (tools act on it by default), * = tab the user is looking at' : '';
+    const legend = mine !== undefined
+      ? '\n\n> = your working tab (tools act on it by default), + = your other tabs (pass their tabId to act there), * = the tab the user is looking at'
+      : '';
     return text((lines.join('\n') || 'No tabs.') + legend);
   },
 
@@ -3556,19 +4233,18 @@ const impl = {
           await beginRun(ctx.run, { tabId: reused.id, mcp: true, task: taskName, agentName: ctx.agentName || '' });
           r = runs.get(ctx.run);
         } else if (r) {
-          const oldTab = r.tabId;
           r.tabId = reused.id;
+          addRunTab(r, reused.id);
           r.lastUsed = Date.now();
           await joinGroup(r, reused.id);
           await paintGroup(r);
           rememberTask(r);
           saveRuns();
           announce(ctx.run, r);
-          if (oldTab && oldTab !== reused.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
           syncOverlay(ctx.run, r, 'start', reused.id).catch(() => {});
         }
         const fresh = await chrome.tabs.get(reused.id);
-        return text(`Reused existing tab ${fresh.id} (${reason}, no duplicate tab opened): ${fresh.title || ''} ${fresh.url || ''}. It is now your working tab.`);
+        return text(`Reused existing tab ${fresh.id} (${reason}, no duplicate tab opened): ${cleanTitle(fresh.title)} ${fresh.url || ''}. It is now your working tab.`);
       }
     }
 
@@ -3584,21 +4260,24 @@ const impl = {
       await beginRun(ctx.run, { tabId: t.id, mcp: true, task: taskName, agentName: ctx.agentName || '' });
       r = runs.get(ctx.run);
     } else if (r) {
-      const oldTab = r.tabId;
       r.tabId = t.id;
+      addRunTab(r, t.id);
       r.lastUsed = Date.now();
       await joinGroup(r, t.id);
       await paintGroup(r);
       rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
-      if (oldTab && oldTab !== t.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
     }
     if (targetUrl) await waitForLoad(t.id);
     if (r) syncOverlay(ctx.run, r, 'start', t.id).catch(() => {});
     const fresh = await chrome.tabs.get(t.id);
-    const note = r ? ` It is now your working tab${background ? ' (opened in the background, in your task tab group; the user keeps their own tab)' : ''}.` : '';
-    return text(`Opened tab ${t.id}: ${fresh.title || ''} ${fresh.url || fresh.pendingUrl || ''}.${note}`);
+    const others = r ? runTabs(r).filter((x) => x !== t.id) : [];
+    const note = r
+      ? ` It is now your working tab${background ? ' (opened in the background, in your tab group; the user keeps their own tab)' : ''}.` +
+        (others.length ? ` Your other tab(s) ${others.join(', ')} stay open and yours: pass tabId to act there, or tabs_switch back.` : '')
+      : '';
+    return text(`Opened tab ${t.id}: ${cleanTitle(fresh.title)} ${fresh.url || fresh.pendingUrl || ''}.${note}`);
   },
 
   async tabs_switch(input, ctx) {
@@ -3620,29 +4299,31 @@ const impl = {
     if (r && (await workspacePrefs()).bg) {
       const tab = await chrome.tabs.get(input.tabId).catch(() => null);
       if (!tab) throw new Error(`Tab ${input.tabId} not found. Use tabs_list.`);
-      const oldTab = r.tabId;
       r.tabId = tab.id;
+      addRunTab(r, tab.id);
       r.lastUsed = Date.now();
       await joinGroup(r, tab.id);
       await paintGroup(r);
       rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
-      if (oldTab && oldTab !== tab.id) syncOverlay(ctx.run, r, 'stop', oldTab, true).catch(() => {});
       syncOverlay(ctx.run, r, 'start', tab.id).catch(() => {});
-      return text(`Now working in tab ${tab.id}: ${tab.title} — ${tab.url} (in the background; the user's view is unchanged).`);
+      const title = String(tab.title || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+      return text(`Now working in tab ${tab.id}: ${title} — ${tab.url} (in the background; the user's view is unchanged).`);
     }
     const tab = await chrome.tabs.update(input.tabId, { active: true });
     await chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
     if (r) {
       r.tabId = tab.id;
+      addRunTab(r, tab.id);
       await joinGroup(r, tab.id);
       await paintGroup(r);
       rememberTask(r);
       saveRuns();
       announce(ctx.run, r);
+      syncOverlay(ctx.run, r, 'start', tab.id).catch(() => {});
     }
-    return text(`Switched to tab ${tab.id}: ${tab.title} — ${tab.url}`);
+    return text(`Switched to tab ${tab.id}: ${String(tab.title || '').replace(/^(?:🟠|🟡|⏸)\s+/, '')} — ${tab.url}`);
   },
 
   async tabs_close(input) {
@@ -4029,19 +4710,17 @@ const impl = {
     const from = await targetPoint(tab, { ref: input.from_ref, coordinate: input.from_coordinate });
     const to = await targetPoint(tab, { ref: input.to_ref, coordinate: input.to_coordinate });
     await attach(tab.id);
-    await showCursor(tab.id, 'move', from.x, from.y, { rect: from.rect, action: t('tool.drag') });
-    await moveTo(tab.id, from.x, from.y);
+    await moveTo(tab.id, from.x, from.y, 0, { rect: from.rect, action: t('tool.drag') });
+    pressVisual(tab.id, from.x, from.y);
     await mouse(tab.id, 'mousePressed', from.x, from.y, { button: 'left', clickCount: 1 });
     await sleep(80);
-    const steps = 12;
-    for (let i = 1; i <= steps; i++) {
-      const x = Math.round(from.x + ((to.x - from.x) * i) / steps);
-      const y = Math.round(from.y + ((to.y - from.y) * i) / steps);
-      await mouse(tab.id, 'mouseMoved', x, y, { button: 'left', buttons: 1 });
-      await sleep(25);
+    try {
+      // Button held down all the way, with a grabbing hand.
+      await moveTo(tab.id, to.x, to.y, 0, { rect: to.rect, action: t('tool.drag'), shape: 'grab', held: true });
+    } finally {
+      await mouse(tab.id, 'mouseReleased', to.x, to.y, { button: 'left', clickCount: 1 });
+      cursorPulse(tab.id, undefined, { shape: '' });
     }
-    await showCursor(tab.id, 'click', to.x, to.y, { rect: to.rect, action: t('tool.drag') });
-    await mouse(tab.id, 'mouseReleased', to.x, to.y, { button: 'left', clickCount: 1 });
     await sleep(200);
     return text(`Dragged from (${from.x}, ${from.y}) to (${to.x}, ${to.y}).`);
   },
@@ -4068,7 +4747,7 @@ const impl = {
   async dismiss_popups(input, ctx) {
     const tab = await resolveTab(input, ctx);
     assertScriptable(tab);
-    await showCursor(tab.id, 'pulse', 0, 0, { action: t('tool.dismiss_popups') });
+    cursorPulse(tab.id, t('tool.dismiss_popups'));
     const frames = await inPage(tab.id, pageDismissPopups, [input.prefer || 'close'], 'ISOLATED', 'all');
     const dismissed = [];
     let containersFound = 0;
@@ -4328,7 +5007,7 @@ impl.update_user = async (input, ctx) => {
     }
   }
   const tab = await resolveTab(input, ctx).catch(() => null);
-  if (tab && message && !RESTRICTED.test(tab.url || '')) await showCursor(tab.id, 'pulse', 0, 0, { action: `💬 ${message.slice(0, 140)}` });
+  if (tab && message && !RESTRICTED.test(tab.url || '')) cursorPulse(tab.id, `💬 ${message.slice(0, 140)}`, { tagMs: 5000 });
   return text(`Shown to the user in Chrome.${plan ? `\nPlan saved (agent_status returns it):\n${formatPlan(plan)}` : ''}\nKeep going, and say the same in your own chat reply.`);
 };
 
@@ -4355,7 +5034,7 @@ const UNSHOT_CHANGERS = new Set(['javascript', 'upload_file', 'wait']);
 // Runs in the page (ISOLATED world). Installs input listeners once; returns positions, and with
 // level 1 a light fingerprint (title, dialogs, live messages, focus), with level 2 a full one
 // (text, form values, ARIA states, visible layout) plus — at 'reset' — a text diff since 'drain'.
-function pageWatch(op, level) {
+function pageWatch(op, level, ptr) {
   let w = window.__omniWatch;
   if (!w) {
     w = window.__omniWatch = { ev: [], ignoreUntil: 0, prevLines: null };
@@ -4427,6 +5106,26 @@ function pageWatch(op, level) {
     out.focus = a && a !== document.body && a !== document.documentElement
       ? `${a.tagName.toLowerCase()} "${cut(a.getAttribute('aria-label') || a.getAttribute('placeholder') || (/^(BUTTON|A|SUMMARY)$/.test(a.tagName) || a.getAttribute('role') ? a.innerText : '') || a.labels?.[0]?.innerText || a.name || a.id || '', 30)}"`
       : '';
+    // The control under the mouse pointer (its :hover styling changes the screen, not the page).
+    if (ptr && Number.isFinite(ptr.x) && Number.isFinite(ptr.y)) {
+      try {
+        let el = document.elementFromPoint(ptr.x, ptr.y);
+        for (let g = 0; el && el.shadowRoot && g < 10; g++) {
+          const inner = el.shadowRoot.elementFromPoint(ptr.x, ptr.y);
+          if (!inner || inner === el) break;
+          el = inner;
+        }
+        if (el && !/^(OMNI-AGENT-OVERLAY|HTML|BODY|CANVAS|VIDEO|IFRAME|FRAME|EMBED|OBJECT)$/.test(el.tagName)) {
+          const small = (n) => {
+            const r = n && n.getBoundingClientRect();
+            return r && r.width > 0 && r.height > 0 && r.width * r.height < innerWidth * innerHeight * 0.08 ? r : null;
+          };
+          const c = el.closest('a,button,input,select,textarea,label,summary,li,tr,[role=button],[role=link],[role=menuitem],[role=tab],[role=option],[role=checkbox],[role=radio],[role=switch],[onclick],[tabindex]');
+          const r = small(c) || small(el);
+          if (r) out.hoverRect = { x: Math.round(r.left), y: Math.round(r.top), w: Math.round(r.width), h: Math.round(r.height) };
+        }
+      } catch {}
+    }
   }
   if (level >= 2) {
     const body = document.body;
@@ -4506,7 +5205,7 @@ function pageNoChangeRisk(x, y) {
 }
 
 function watchProbe(tabId, op, level = 0) {
-  return Promise.race([inPage(tabId, pageWatch, [op, level]).catch(() => null), sleep(1200).then(() => null)]);
+  return Promise.race([inPage(tabId, pageWatch, [op, level, lastPointer.get(tabId) || null]).catch(() => null), sleep(1200).then(() => null)]);
 }
 
 // loose: ignore where the keyboard focus is (the action itself put it there, or it moved to a button).
@@ -4618,6 +5317,7 @@ function gridOf(rgba, w, h, cell = 16) {
 
 function visualDiff(a, b, skip = null) {
   if (!a || !b || a.gw !== b.gw || a.gh !== b.gh) return null;
+  const boxes = (Array.isArray(skip) ? skip : [skip]).filter(Boolean);
   let changed = 0;
   let x1 = Infinity;
   let y1 = Infinity;
@@ -4627,7 +5327,7 @@ function visualDiff(a, b, skip = null) {
     if (Math.abs(a.v[i] - b.v[i]) <= 8) continue;
     const cx = i % a.gw;
     const cy = (i / a.gw) | 0;
-    if (skip && (cx + 1) * a.cell > skip.x1 && cx * a.cell < skip.x2 && (cy + 1) * a.cell > skip.y1 && cy * a.cell < skip.y2) continue;
+    if (boxes.some((k) => (cx + 1) * a.cell > k.x1 && cx * a.cell < k.x2 && (cy + 1) * a.cell > k.y1 && cy * a.cell < k.y2)) continue;
     changed++;
     if (cx < x1) x1 = cx;
     if (cy < y1) y1 = cy;
@@ -4638,6 +5338,13 @@ function visualDiff(a, b, skip = null) {
   return { changed, ratio: changed / a.v.length, box: changed ? { x1: x1 * c, y1: y1 * c, x2: (x2 + 1) * c, y2: (y2 + 1) * c } : null };
 }
 
+
+// The [SCREEN WATCH] note goes right after the result's first text block: scripts and HTTP API
+// callers that read content[0].text still get the result itself, and the agent reads the note with it.
+function addWatchNote(content, note) {
+  const i = content.findIndex((c) => c && c.type === 'text');
+  content.splice(i < 0 ? content.length : i + 1, 0, { type: 'text', text: note });
+}
 async function watchBefore(name, input, ctx) {
   if (ctx) delete ctx.__watch;
   const tab = await resolveTab(input, ctx).catch(() => null);
@@ -4724,7 +5431,7 @@ async function watchBefore(name, input, ctx) {
           content.push({ type: 'image', mediaType: 'image/jpeg', data: fresh.data });
           content.push({ type: 'text', text: `Fresh screenshot of tab ${tab.id} (${tab.url}), ${fresh.w}x${fresh.h}px.${fresh.legend ? '\n' + fresh.legend : ''}` });
         } catch {}
-        if (out.note) content.unshift({ type: 'text', text: out.note });
+        if (out.note) addWatchNote(content, out.note);
         out.block = { content, isError: true };
         out.blocked = true;
       }
@@ -4871,12 +5578,16 @@ async function watchAfter(tabId, name, input, result, watch = null) {
       }
     } catch {}
     if (shot && watch?.beforeShotValid) {
+      const k = shot.w / Math.max(1, cur.vw);
+      const box = (x, y, w, h, pad) => ({ x1: (x - pad) * k, y1: (y - pad) * k, x2: (x + w + pad) * k, y2: (y + h + pad) * k });
+      const skip = [];
       // The focused field's ring and blinking caret are not a change: leave that box out of the comparison.
       const fr = cur.focusRect;
-      const k = shot.w / Math.max(1, cur.vw);
-      const skip = fr && fr.w > 0 && fr.h > 0 && fr.w * fr.h < cur.vw * cur.vh * 0.25
-        ? { x1: (fr.x - 6) * k, y1: (fr.y - 6) * k, x2: (fr.x + fr.w + 6) * k, y2: (fr.y + fr.h + 6) * k }
-        : null;
+      if (fr && fr.w > 0 && fr.h > 0 && fr.w * fr.h < cur.vw * cur.vh * 0.25) skip.push(box(fr.x, fr.y, fr.w, fr.h, 6));
+      // Nor is Omni's own pointer (where it was in the earlier screenshot and where it is now), or the hover
+      // styling of the button or link under it.
+      for (const c of [watch.beforeShot?.cursor, shot.cursor]) if (c) skip.push({ x1: (c.x - 16) * k, y1: (c.y - 16) * k, x2: (c.x + 22) * k, y2: (c.y + 32) * k });
+      for (const hr of [watch.before?.hoverRect, cur.hoverRect]) if (hr && hr.w > 0 && hr.h > 0) skip.push(box(hr.x, hr.y, hr.w, hr.h, 4));
       vis = visualDiff(watch.beforeShot.thumb, shot.thumb, skip);
     }
   }
@@ -4896,7 +5607,7 @@ async function watchAfter(tabId, name, input, result, watch = null) {
       content.push({ type: 'text', text: 'The screen looks exactly like your previous screenshot, so it is not attached again (its ref labels still apply).' });
     } else {
       content.push({ type: 'image', mediaType: 'image/jpeg', data: shot.data });
-      content.push({ type: 'text', text: `Screenshot after this step, ${shot.w}x${shot.h}px (coordinates for the next click come from this image).${shot.legend ? '\n' + shot.legend : ''}` });
+      content.push({ type: 'text', text: `Screenshot after this step, ${shot.w}x${shot.h}px (coordinates for the next click come from this image).${shot.cursor ? POINTER_NOTE : ''}${shot.legend ? '\n' + shot.legend : ''}` });
     }
   }
   watchMarks.set(tabId, {
@@ -4914,6 +5625,28 @@ async function watchAfter(tabId, name, input, result, watch = null) {
   });
 }
 
+// Tools that act without moving the pointer: it stays put and says what is going on.
+const PULSE_TOOLS = {
+  read_page: 'tool.read_page',
+  find: 'tool.find',
+  get_page_text: 'tool.get_page_text',
+  navigate: 'tool.navigate',
+  wait: 'tool.wait',
+  javascript: 'tool.javascript',
+  upload_file: 'tool.upload_file',
+  read_console: 'tool.read_console',
+  read_network: 'tool.read_network',
+};
+
+function pulseLabel(name, input) {
+  let label = tr(PULSE_TOOLS[name], name);
+  if (name === 'navigate' && input.url) {
+    const u = String(input.url).trim();
+    label += u === 'back' ? ' ←' : u === 'forward' ? ' →' : u === 'reload' ? ' ⟳' : `: ${u.replace(/^[a-z][a-z0-9+.-]*:\/\//i, '').split(/[/?#]/)[0].slice(0, 40)}`;
+  } else if (name === 'find' && input.query) label += `: "${String(input.query).slice(0, 28)}"`;
+  return label;
+}
+
 export async function executeTool(name, input = {}, ctx = {}) {
   const fn = impl[name];
   if (!fn) return fail(`Unknown tool "${name}".`);
@@ -4923,10 +5656,18 @@ export async function executeTool(name, input = {}, ctx = {}) {
     if (ctx?.run) {
       await waitIfPaused(ctx.run);
       const r = runs.get(ctx.run);
-      if (r && !['wait', 'tabs_list'].includes(name)) {
+      if (r && !['wait', 'tabs_list', 'tabs_close', 'agent_status', 'browsers_list', 'browser_select'].includes(name)) {
         r.step = (r.step || 0) + 1;
-        syncOverlay(ctx.run, r, 'state').catch(() => {});
+        const acted = Number.isInteger(input.tabId) ? input.tabId : r.tabId;
+        if (Number.isInteger(input.tabId) && !['tabs_switch', 'tabs_create'].includes(name) && addRunTab(r, input.tabId)) {
+          saveRuns();
+          announce(ctx.run, r);
+          syncOverlay(ctx.run, r, 'start', input.tabId).catch(() => {});
+        } else if (isLive(r)) {
+          syncOverlay(ctx.run, r, 'state', acted).catch(() => {});
+        }
       }
+      if (r && PULSE_TOOLS[name] && isLive(r)) cursorPulse(Number.isInteger(input.tabId) ? input.tabId : r.tabId, pulseLabel(name, input));
     }
     const watch = WATCH_TOOLS.has(name) ? await watchBefore(name, input, ctx).catch(() => null) : null;
     if (watch?.block) {
@@ -4942,7 +5683,7 @@ export async function executeTool(name, input = {}, ctx = {}) {
     }
     if (watch?.tabId) {
       await watchAfter(watch.tabId, name, input, res, watch).catch(() => {});
-      if (watch.note && res && Array.isArray(res.content)) res.content.unshift({ type: 'text', text: watch.note });
+      if (watch.note && res && Array.isArray(res.content)) addWatchNote(res.content, watch.note);
     }
     return res;
   } catch (e) {

@@ -20,5 +20,7 @@ jobs:
         run: node tests/mcp-compat.js
       - name: Run screen-watch tests
         run: node tests/screen-watch.js
+      - name: Run workspace tests (pointer, tab groups, multi-tab, CAPTCHA handoff)
+        run: node tests/workspace.js
       - name: Run E2E tests
         run: npm test

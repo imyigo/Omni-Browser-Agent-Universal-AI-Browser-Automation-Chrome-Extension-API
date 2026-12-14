@@ -304,7 +304,23 @@ const EFFECTS_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Ef
 <script>let n=0;const cv=document.getElementById('cv');cv.onclick=()=>{const g=cv.getContext('2d');g.fillStyle='#c00';g.fillRect(10+(n%8)*34,20,28,60);n++;};</script>
 </body></html>`;
 
+// Workspace suite: a link, a text field, a paragraph and buttons, and a log of the mouse moves the page got.
+const WORKSPACE_PAGE = (n) => `<!doctype html><html><head><meta charset="utf-8"><title>Workspace ${n}</title>
+<style>body{font:16px sans-serif;margin:24px} a,button,input{display:block;margin:26px 0;font-size:16px} button{width:220px;height:44px} input{width:300px;height:36px}
+#far{position:absolute;left:760px;top:430px}</style></head><body>
+<h1>Workspace ${n}</h1>
+<p id="para">Bu bir paragraf metni, imleç burada yazı imlecine döner.</p>
+<a id="lnk" href="#go">Bir bağlantı</a>
+<input id="q" placeholder="Ara">
+<button id="btn" onclick="document.title='pressed ${n}'">Bas</button>
+<button id="far" onclick="document.title='far ${n}'">Uzak düğme</button>
+<script>window.moves=[];addEventListener('mousemove',function(e){moves.push([e.clientX,e.clientY]);if(moves.length>500)moves.shift()},true);</script>
+</body></html>`;
+
 const ROUTES_18999 = {
+  '/workspace': WORKSPACE_PAGE(1),
+  '/workspace2': WORKSPACE_PAGE(2),
+  '/workspace3': WORKSPACE_PAGE(3),
   '/page': PAGE,
   '/long': LONG_PAGE,
   '/effects': EFFECTS_PAGE,

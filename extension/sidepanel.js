@@ -124,24 +124,69 @@ async function refreshTab() {
 chrome.tabs.onActivated.addListener((i) => i.windowId === windowId && refreshTab());
 chrome.tabs.onUpdated.addListener((id, info, tab) => (id === extState.tabId || (tab.active && tab.windowId === windowId)) && (info.title || info.status === 'complete') && refreshTab());
 
+const RUN_COLORS = { orange: '#d97757', purple: '#9061c9', cyan: '#0e9fb5', pink: '#d4508f', red: '#d64b3f', grey: '#6b7280', blue: '#3b82f6' };
+
+// Titles of tabs the dock knows only by id; null once the tab is gone.
+const tabMeta = new Map();
+async function lookUpTab(tabId) {
+  tabMeta.set(tabId, null);
+  const tab = await chrome.tabs.get(tabId).catch(() => null);
+  if (!tab) return;
+  tabMeta.set(tabId, { id: tab.id, title: tab.title, url: tab.url, favIconUrl: tab.favIconUrl, active: tab.active });
+  renderExtDock();
+}
+chrome.tabs.onRemoved.addListener((tabId) => {
+  if (tabMeta.has(tabId)) tabMeta.set(tabId, null);
+});
+
+async function jumpToTab(tabId) {
+  if (!Number.isInteger(tabId)) return;
+  const tab = await chrome.tabs.update(tabId, { active: true }).catch(() => null);
+  if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
+}
+
+function favImg(url, cls) {
+  const img = el('img', cls);
+  img.alt = '';
+  img.src = url && /^(https?|data):/i.test(url) ? url : 'icons/icon16.png';
+  img.onerror = () => {
+    img.onerror = null;
+    img.src = 'icons/icon16.png';
+  };
+  return img;
+}
+
 function renderActiveRuns(list) {
   const bar = $('activeRunsBar');
   if (!bar) return;
   const items = Array.isArray(list) ? list : [];
+  syncExtTabsFromRuns(items);
   bar.classList.toggle('hidden', !items.length);
   bar.innerHTML = '';
   for (const r of items) {
-    const b = el('button', 'run-pill' + (r.state === 'approval' || r.state === 'handoff' ? ' approval' : ''));
-    const label = [r.agentName || (r.mcp ? 'MCP' : 'Omni'), r.taskName, short(r.title || `#${r.tabId}`, 20)].filter(Boolean).join(' · ');
+    const st = r.state === 'approval' || r.state === 'handoff' ? ' approval' : r.state === 'paused' ? ' paused' : r.state === 'idle' ? ' idle' : '';
+    const b = el('button', 'run-pill' + st);
+    const n = Array.isArray(r.tabs) ? r.tabs.length : 0;
+    const label = [r.agentName || (r.mcp ? 'MCP' : 'Omni'), r.taskName, r.title ? short(r.title, 20) : '', n > 1 ? t('run.tabs', { n }) : ''].filter(Boolean).join(' · ');
     b.innerHTML = `<span class="rdot"></span><span class="rtxt">${escapeHtml(label)}</span><span>↗</span>`;
-    b.title = t('tab.jump');
-    b.onclick = async () => {
-      if (!Number.isInteger(r.tabId)) return;
-      const tab = await chrome.tabs.update(r.tabId, { active: true }).catch(() => null);
-      if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    };
+    if (RUN_COLORS[r.color] && !st) b.style.setProperty('--run', RUN_COLORS[r.color]);
+    b.title = r.state === 'idle' ? t('run.idleTip') : t('tab.jump');
+    b.onclick = () => jumpToTab(r.tabId);
     bar.appendChild(b);
   }
+}
+
+// The run list carries the agent's tabs with fresh titles: keep the dock's tab card in step with it.
+function syncExtTabsFromRuns(list) {
+  if (!extState.run) return;
+  const r = list.find((x) => x.run === extState.run);
+  if (!r) return;
+  const tabs = Array.isArray(r.tabs) ? r.tabs : [];
+  if (JSON.stringify(tabs) === JSON.stringify(extState.tabs) && r.tabId === extState.tabId) return;
+  extState.tabs = tabs;
+  if (Number.isInteger(r.tabId)) extState.tabId = r.tabId;
+  renderExtDock();
+  refreshTab();
 }
 
 async function refreshActiveRuns() {
@@ -164,6 +209,7 @@ const extState = {
   obstacles: [],
   feedback: [],
   plan: null,
+  tabs: [],
 };
 
 function applyExtStateSnapshot(snap) {
@@ -179,6 +225,7 @@ function applyExtStateSnapshot(snap) {
   if (Array.isArray(snap.steps)) extState.steps = snap.steps;
   if (Array.isArray(snap.feedback)) extState.feedback = snap.feedback;
   extState.plan = Array.isArray(snap.plan) ? snap.plan : null;
+  if (Array.isArray(snap.tabs)) extState.tabs = snap.tabs;
   renderExtDock();
   refreshTab();
 }
@@ -221,16 +268,9 @@ function renderExtDock() {
   head.innerHTML = `<span class="ext-dock-dot"></span><span class="ext-dock-badge">${escapeHtml(clientLabel)}</span><span class="ext-dock-title">${escapeHtml(titleText)} (${extState.steps.length})</span>`;
 
   const acts = el('div', 'ext-dock-actions');
-  if (Number.isInteger(extState.tabId)) {
-    const jBtn = el('button', 'ext-dock-btn', escapeHtml(t('ext.jump')));
-    jBtn.onclick = async () => {
-      const tab = await chrome.tabs.update(extState.tabId, { active: true }).catch(() => null);
-      if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-    };
-    acts.appendChild(jBtn);
-  }
   if (isHandoff) {
     const hBtn = el('button', 'ext-dock-btn ok', escapeHtml(t('hud.doneResume')));
+    hBtn.id = 'extHandoffDoneBtn';
     hBtn.onclick = async () => {
       await chrome.runtime.sendMessage({ type: 'handoff-done-from-panel', run: extState.run }).catch(() => {});
       extState.obstacles = [];
@@ -241,12 +281,14 @@ function renderExtDock() {
   }
   if ((extState.active || extState.paused || isHandoff) && extState.run) {
     const pBtn = el('button', 'ext-dock-btn', escapeHtml(extState.paused ? t('hud.resume') : t('hud.pause')));
+    pBtn.id = 'extPauseBtn';
     pBtn.onclick = async () => {
       const res = await chrome.runtime.sendMessage({ type: 'toggle-pause-from-page', run: extState.run }).catch(() => null);
       if (res) extState.paused = !!res.paused;
       renderExtDock();
     };
     const sBtn = el('button', 'ext-dock-btn danger', escapeHtml(t('hud.stop')));
+    sBtn.id = 'extStopBtn';
     sBtn.onclick = async () => {
       await chrome.runtime.sendMessage({ type: 'stop-from-page', run: extState.run }).catch(() => {});
       extState.active = false;
@@ -272,8 +314,55 @@ function renderExtDock() {
 
   if (extState.obstacles.length) {
     const obRow = el('div', 'ext-dock-obs');
-    obRow.textContent = extState.obstacles.map((o) => `${o.kind}: ${o.message || ''}`).join(' · ');
+    obRow.textContent = extState.obstacles.map((o) => `${o.kind}: ${o.message || o.detail || ''}`).join(' · ');
     dock.appendChild(obRow);
+  }
+
+  // Where the agent is working: that tab (click to go there) and the other tabs it has open.
+  const tabs = Array.isArray(extState.tabs) ? extState.tabs : [];
+  let work = tabs.find((x) => x.working) || (Number.isInteger(extState.tabId) ? tabs.find((x) => x.id === extState.tabId) || { id: extState.tabId } : null);
+  if (work && !work.title && !work.url) {
+    // Only the tab id is known (for example after the run ended): show the tab's own title, or no card
+    // once the tab is closed.
+    const meta = tabMeta.get(work.id);
+    if (meta === undefined) lookUpTab(work.id);
+    work = meta ? { ...meta, ...work, title: meta.title, url: meta.url } : null;
+  }
+  if (work) {
+    const card = el('div', 'ext-work');
+    card.id = 'extWorkTab';
+    card.dataset.tabId = String(work.id);
+    card.title = t('tab.jump');
+    card.appendChild(favImg(work.favIconUrl, 'ext-work-fav'));
+    const meta = el('div', 'ext-work-meta');
+    const label = isHandoff ? t('ext.tabHandoff') : extState.active ? t('ext.tabWorking') : t('ext.tabLast');
+    const where = [host(work.url || ''), work.active ? t('ext.tabVisible') : ''].filter(Boolean).join(' · ');
+    meta.innerHTML = `<span class="ext-work-label">${escapeHtml(label)}</span><span class="ext-work-title">${escapeHtml(short(work.title || work.url || `#${work.id}`, 80))}</span>${where ? `<span class="ext-work-host">${escapeHtml(where)}</span>` : ''}`;
+    card.appendChild(meta);
+    const go = el('button', 'ext-dock-btn primary', escapeHtml(t('ext.goToTab')));
+    go.id = 'extWorkGo';
+    go.onclick = (e) => {
+      e.stopPropagation();
+      jumpToTab(work.id);
+    };
+    card.appendChild(go);
+    card.onclick = () => jumpToTab(work.id);
+    dock.appendChild(card);
+    const others = tabs.filter((x) => x.id !== work.id);
+    if (others.length) {
+      const row = el('div', 'ext-work-tabs');
+      row.appendChild(el('span', 'ext-work-tabs-label', escapeHtml(t('ext.otherTabs', { n: others.length }))));
+      for (const o of others.slice(0, 8)) {
+        const chip = el('button', 'ext-tab-chip' + (o.active ? ' visible' : ''));
+        chip.dataset.tabId = String(o.id);
+        chip.title = [o.title, o.url].filter(Boolean).join('\n');
+        chip.appendChild(favImg(o.favIconUrl, ''));
+        chip.appendChild(el('span', '', escapeHtml(short(o.title || host(o.url || '') || `#${o.id}`, 24))));
+        chip.onclick = () => jumpToTab(o.id);
+        row.appendChild(chip);
+      }
+      dock.appendChild(row);
+    }
   }
 
   // Non-blocking feedback composer for the controlling MCP agent
@@ -543,18 +632,14 @@ function bindUI() {
       refreshBridge();
     }
   };
-  $('tabChip').onclick = async () => {
-    if (!Number.isInteger(extState.tabId)) return;
-    const tab = await chrome.tabs.update(extState.tabId, { active: true }).catch(() => null);
-    if (tab?.windowId) chrome.windows.update(tab.windowId, { focused: true }).catch(() => {});
-  };
+  $('tabChip').onclick = () => jumpToTab(extState.tabId);
   document.querySelectorAll('[data-close]').forEach((b) => (b.onclick = () => $(b.dataset.close).classList.add('hidden')));
   $('setLanguage').addEventListener('change', async () => {
     settings.language = $('setLanguage').value;
     await saveSettings(settings);
     relocalize();
   });
-  for (const id of ['mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setShowCursor', 'setHumanPace', 'setWorkInBackground', 'setGroupTabs', 'setCollapseDone']) {
+  for (const id of ['mcpEnabled', 'mcpUrl', 'mcpToken', 'mcpLabel', 'setShowCursor', 'setHumanPace', 'setAutoShot', 'setWorkInBackground', 'setGroupTabs', 'setCollapseDone']) {
     $(id).addEventListener('change', saveGeneral);
   }
 }

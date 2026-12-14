@@ -360,6 +360,7 @@ Write-Output "$($p.ProcessName) — $($p.MainWindowTitle)"
       return { content: [{ type: 'text', text: `Launched: ${input.target}` }] };
     }
   }
+  if (!IS_WIN && !IS_MAC) throw new Error(`Desktop windows is not supported on ${process.platform}.`);
   throw new Error(`Unknown desktop_windows action "${act}".`);
 }
 

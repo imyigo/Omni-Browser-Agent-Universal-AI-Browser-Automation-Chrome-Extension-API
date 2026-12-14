@@ -185,7 +185,7 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     extWs.send(
       JSON.stringify({
         type: 'hello',
-        version: '1.3.0',
+        version: '1.4.0',
         browser: { id: 'br-compat-1', label: 'Compat Chrome', model: 'mock-gpt', os: 'win' },
         tools: [],
       }),
@@ -227,7 +227,8 @@ async function waitFor(fn, timeout = 10000, step = 100) {
       `count=${tools.length} agent_status=${!!agentStatusTool} wait_for_handoff=${!!waitHandoffTool} desktop=${hasDesktop} anyOf=${anyOfOk}`,
     );
     const dw = await clientA.rpc('tools/call', { name: 'desktop_windows', arguments: { action: 'list' } });
-    check('desktop_windows list runs natively via MCP', !dw.result?.isError && (dw.result?.content?.[0]?.text || '').length > 0, (dw.result?.content?.[0]?.text || '').split('\n')[0].slice(0, 80));
+    const dwTxt = dw.result?.content?.[0]?.text || '';
+    check('desktop_windows list runs natively via MCP (or a clean unsupported-platform error)', (!dw.result?.isError && dwTxt.length > 0) || /not supported on/i.test(dwTxt), dwTxt.split('\n')[0].slice(0, 80));
     const ds = await clientA.rpc('tools/call', { name: 'desktop_screenshot', arguments: { max_width: 640 } });
     const dsImg = (ds.result?.content || []).find((c) => c.type === 'image');
     const dsTxt = (ds.result?.content || []).find((c) => c.type === 'text')?.text || '';

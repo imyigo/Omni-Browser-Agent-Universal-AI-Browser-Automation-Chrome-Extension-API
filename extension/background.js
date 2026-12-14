@@ -16,6 +16,9 @@ import {
   tabForNotification,
   inspectTabObstacles,
   normalizePlan,
+  markRunOrphaned,
+  sweepRuns,
+  debugAgeRun,
 } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
@@ -49,6 +52,7 @@ const extState = {
   steps: [],
   feedback: [],
   plan: null,
+  tabs: [],
 };
 
 function obstacleLabel(kind) {
@@ -72,7 +76,8 @@ function clientOfRun(runKey) {
 function recordFeedbackEntry(entry) {
   const idx = extState.feedback.findIndex((x) => x.id === entry.id);
   if (idx >= 0) extState.feedback[idx] = { ...extState.feedback[idx], ...entry };
-  else {
+  else if (entry.text) {
+    // A status update for a message this panel never saw (sent from elsewhere) has no text: skip it.
     extState.feedback.push(entry);
     if (extState.feedback.length > MAX_FEEDBACK_HISTORY) extState.feedback.shift();
   }
@@ -107,6 +112,7 @@ function getExtStateSnapshotSync() {
     steps: extState.steps.slice(-MAX_EXT_STEPS),
     feedback: extState.feedback.slice(-20),
     plan: extState.plan,
+    tabs: Array.isArray(extState.tabs) ? extState.tabs.slice() : [],
   };
 }
 
@@ -134,7 +140,8 @@ async function buildExtStateSnapshot() {
     extState.state = activeMcp.state || 'running';
     extState.paused = extState.state === 'paused';
     extState.handoff = extState.state === 'handoff' || (activeMcp.obstacles?.length > 0);
-    extState.active = extState.state !== 'done' && extState.state !== 'stopped';
+    extState.active = !['done', 'stopped', 'idle'].includes(extState.state);
+    if (Array.isArray(activeMcp.tabs)) extState.tabs = activeMcp.tabs;
     if (Array.isArray(activeMcp.obstacles) && activeMcp.obstacles.length) extState.obstacles = activeMcp.obstacles;
   }
   return { ...getExtStateSnapshotSync(), activeRuns: enrichedRuns };
@@ -207,6 +214,12 @@ async function syncNotchOverlay(tabId, opts = {}) {
 function handleRunStatusChange(ev) {
   if (!ev || typeof ev !== 'object') return;
   const runKey = String(ev.run || '');
+  if (ev.replacedBy) {
+    // A quiet run handed its tab to a new run of the same agent: nothing ended from the user's point of view.
+    extRuns.delete(runKey);
+    sendWs({ type: 'run-status-update', run: runKey, client: runKey.startsWith('mcp:') ? runKey.slice(4) : '', state: 'done', tabId: ev.tabId ?? null, obstacles: [] });
+    return;
+  }
   const isMcp = !!ev.mcp || runKey.startsWith('mcp:');
   const obstacles = Array.isArray(ev.obstacles) ? ev.obstacles : [];
   const stateVal = ev.state || 'running';
@@ -245,8 +258,9 @@ function handleRunStatusChange(ev) {
     extState.state = stateVal;
     extState.paused = stateVal === 'paused';
     extState.handoff = stateVal === 'handoff' || obstacles.length > 0;
-    extState.active = stateVal !== 'done' && stateVal !== 'stopped';
-    extState.obstacles = stateVal === 'done' || stateVal === 'stopped' ? [] : obstacles;
+    extState.active = !['done', 'stopped', 'idle'].includes(stateVal);
+    extState.obstacles = ['done', 'stopped', 'idle'].includes(stateVal) ? [] : obstacles;
+    if (Array.isArray(ev.tabs)) extState.tabs = ev.tabs;
 
     sendWs({
       type: 'run-status-update',
@@ -259,7 +273,7 @@ function handleRunStatusChange(ev) {
       obstacles,
     });
 
-    if (Number.isInteger(ev.tabId) && stateVal !== 'done' && stateVal !== 'stopped') {
+    if (Number.isInteger(ev.tabId) && !['done', 'stopped', 'idle'].includes(stateVal)) {
       syncNotchOverlay(ev.tabId, { run: runKey, state: stateVal, obstacles }).catch(() => {});
     }
   }
@@ -483,6 +497,17 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'runs-list') {
     activeRuns().then(sendResponse, () => sendResponse([]));
+    return true;
+  }
+  if (msg.type === 'debug-age-run') {
+    // Test hook: only the extension's own pages (not scripts injected into web pages) may age a run.
+    if (sender?.id !== chrome.runtime.id || !String(sender?.url || '').startsWith(chrome.runtime.getURL(''))) return;
+    debugAgeRun(String(msg.run || ''), msg.ms).then(sendResponse, () => sendResponse('error'));
+    return true;
+  }
+  if (msg.type === 'debug-client-gone') {
+    if (sender?.id !== chrome.runtime.id || !String(sender?.url || '').startsWith(chrome.runtime.getURL(''))) return;
+    markRunOrphaned(String(msg.run || '')).then(sendResponse, () => sendResponse(false));
     return true;
   }
   if (msg.type === 'runs-idle') {
@@ -992,6 +1017,9 @@ async function connectBridge() {
             endRun(msg.runId).catch(() => {});
           }
         }
+      } else if (msg.type === 'client-gone') {
+        // That agent's MCP process exited: its run goes quiet now, so its next process takes the same tab back.
+        if (msg.client) markRunOrphaned('mcp:' + String(msg.client)).catch(() => {});
       } else if (msg.type === 'reload') {
         chrome.runtime.reload();
       } else if (msg.type === 'error') {
@@ -1309,7 +1337,7 @@ async function handleCall(sock, msg) {
     ];
     const isNoBind = noBind.includes(msg.name);
     if (!isNoBind) {
-      await touchMcpRun(ctx.run, { tabId: msg.input?.tabId, task: msg.input?.task, agentName: ctx.agentName }).catch(() => {});
+      await touchMcpRun(ctx.run, { tabId: msg.input?.tabId, task: msg.input?.task, agentName: ctx.agentName, profile: msg.clientProfile || '' }).catch(() => {});
     }
     const info = await runInfo(ctx.run).catch(() => null);
     trackInDock =
@@ -1461,7 +1489,9 @@ function summarize(input) {
 }
 
 chrome.alarms.onAlarm.addListener((a) => {
-  if (a.name === 'omni-bridge' && (!ws || ws.readyState === WebSocket.CLOSED)) connectBridge();
+  if (a.name !== 'omni-bridge') return;
+  if (!ws || ws.readyState === WebSocket.CLOSED) connectBridge();
+  sweepRuns().catch(() => {});
 });
 
 // ------------------------------------------------------------------ local AI runs (side panel <-> broker)

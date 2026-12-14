@@ -178,7 +178,7 @@ export const TOOL_DEFS = [
     name: 'tabs_list',
     risk: 'read',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    description: 'List open tabs (id, group, title, url, pinned/muted/audible) in all normal windows. Marks your working tab (>) and the tab the user is looking at (*).',
+    description: 'List open tabs (id, group, title, url, pinned/muted/audible) in all normal windows. Marks your working tab (>), your other tabs (+) and the tab the user is looking at (*).',
     input_schema: { type: 'object', properties: {} },
   },
   {

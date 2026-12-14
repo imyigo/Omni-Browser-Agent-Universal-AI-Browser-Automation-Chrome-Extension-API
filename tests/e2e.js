@@ -169,50 +169,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('protected page -> clear error', r.isError && /protected|cannot be controlled/i.test(r.content[0].text), r.content[0].text.slice(0, 120));
   await tool('navigate', { url: 'http://127.0.0.1:18999/page' });
 
-  // ---- full agent loop via the side panel UI with a mock OpenAI-compatible provider
-  await c.eval(
-    panel,
-    `chrome.storage.local.set({settings:{profiles:[{id:'p1',name:'Mock OpenAI',preset:'custom',kind:'openai',baseUrl:'http://127.0.0.1:18999/v1',apiKey:'x',model:'mock-gpt',vision:true},{id:'p2',name:'Mock Claude',preset:'custom-anthropic',kind:'anthropic',baseUrl:'http://127.0.0.1:18999/anthropic',apiKey:'x',model:'claude-opus-5-5',vision:true,maxTokens:32000}],activeProfileId:'p1',permissionMode:'auto',maxSteps:20,customInstructions:'',mcp:{enabled:false,url:'ws://127.0.0.1:17399/extension',token:''}}})`,
-  );
-  await c.send('Page.reload', {}, panel);
-  await sleep(1500);
-  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
-  await c.eval(panel, `document.getElementById('input').value='Formu doldur'; document.getElementById('sendBtn').click(); 1`);
-  const done = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu') && !document.getElementById('sendBtn').classList.contains('stop')`), 40000);
-  check('OpenAI-compatible agent loop completes', !!done, done ? '' : await c.eval(panel, 'document.body.innerText.slice(0,600)'));
-  const pageState = await c.eval(page, `JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})`);
-  check('agent actions changed the page', pageState === '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}', pageState);
-  const ui = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, groups: document.querySelectorAll('.tool-group').length, ok: document.querySelectorAll('.tool.ok').length, err: document.querySelectorAll('.tool.err').length, table: !!document.querySelector('.md table'), errText: [...document.querySelectorAll('.tool.err .tool-body')].map(e=>e.innerText).join(' || ')})`);
-  check('UI shows collapsible tool groups + tool cards all ok + markdown table', ui.tools === 7 && ui.ok === 7 && ui.groups >= 1 && ui.table, JSON.stringify(ui));
-  const log1 = await (await fetch('http://127.0.0.1:18999/log')).json();
-  check('screenshot forwarded as image to OpenAI-compatible API', log1.some((l) => l.api === 'openai' && l.hasImageMsg));
-
-  // history persisted
-  const hist = await c.eval(panel, `chrome.storage.local.get('convIndex').then(x=>x.convIndex.length)`);
-  check('conversation saved to history', hist >= 1);
-
-  // ---- Anthropic adapter (thinking replay, tool loop) in "ask" mode with approval
-  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p2'; settings.permissionMode='ask'; return chrome.storage.local.set({settings})})`);
-  await c.send('Page.reload', {}, panel);
-  await sleep(1500);
-  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'claude-opus-5-5'`));
-  await c.eval(panel, `document.getElementById('input').value='Artır butonuna bas'; document.getElementById('sendBtn').click(); 1`);
-  const appr = await waitFor(() => c.eval(panel, `!!document.querySelector('.approval .btn.primary')`), 20000);
-  check('ask mode shows approval card', !!appr, appr ? await c.eval(panel, `document.querySelector('.approval .what').innerText`) : '');
-  if (appr) await c.eval(panel, `document.querySelector('.approval .btn.primary').click(); 1`);
-  const done2 = await waitFor(() => c.eval(panel, `document.body.innerText.includes('Anthropic akışı tamam')`), 20000);
-  check('Anthropic agent loop completes', !!done2);
-  const sayac = await c.eval(page, `c.textContent`);
-  check('Anthropic click executed after approval', sayac === '2', sayac);
-  const log2 = (await (await fetch('http://127.0.0.1:18999/log')).json()).filter((l) => l.api === 'anthropic');
-  check('thinking blocks replayed with signature', log2.length === 3 && log2.every((l) => l.thinkingReplayed), JSON.stringify(log2.map((l) => l.thinkingReplayed)));
-  check(
-    'Anthropic request shape (adaptive thinking, headers, caching, no temperature)',
-    log2[0].thinkingParam?.type === 'adaptive' && log2[0].headerVersion === '2023-06-01' && log2[0].browserAccess === 'true' && log2[0].cache?.type === 'ephemeral' && log2[0].temperature === undefined,
-    JSON.stringify(log2[0]),
-  );
-  const thinkUI = await c.eval(panel, `document.querySelectorAll('details.thinking').length`);
-  check('thinking shown in UI', thinkUI >= 1);
+  // (The chat screen and its model providers were removed in the MCP hub redesign; agents connect over MCP below.)
 
   // ---- background work: the agent keeps working in its own tab (in an "Omni" tab group) while the user uses another tab
   const { targetId: userTarget } = await c.send('Target.createTarget', { url: 'http://127.0.0.1:18999/page?user' });
@@ -263,32 +220,6 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   const gDone = await groupOf(tabId);
   check('group shows "needs you" while waiting for approval, "✓" when done', /^Omni · (needs you|onay bekliyor)$/.test(gAppr?.title || '') && gAppr?.color === 'yellow' && gDone?.title === 'Omni ✓' && gDone?.color === 'green', `${JSON.stringify(gAppr)} ${JSON.stringify(gDone)}`);
   await c.eval(panel, `chrome.tabs.remove(${newTabId}).then(()=>1)`);
-
-  // Full agent loop from the panel: the user switches to another tab right after sending; the agent keeps
-  // working in the tab it started in.
-  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
-  await c.send('Page.reload', {}, panel);
-  await sleep(1500);
-  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
-  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
-  await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/page', active:true}).then(()=>1)`);
-  await sleep(1200);
-  await c.eval(panel, `document.getElementById('input').value='Formu doldur'; document.getElementById('sendBtn').click(); 1`);
-  await sleep(150);
-  await focusUser();
-  const chipWorking = await waitFor(() => c.eval(panel, `document.getElementById('tabChip').classList.contains('working') && document.getElementById('tabTitle').textContent`), 5000, 100);
-  const done3 = await waitFor(() => c.eval(panel, `document.body.innerText.includes('form dolduruldu') && !document.getElementById('sendBtn').classList.contains('stop')`), 40000);
-  const st3 = await c.eval(page, `JSON.stringify({ad: ad.value, sayac: c.textContent, sehir: sehir.value, ok: ok.checked})`);
-  const user3 = await c.eval(userPage, `JSON.stringify({ad: ad.value, sayac: c.textContent})`);
-  const ui3 = await c.eval(panel, `({tools: document.querySelectorAll('.tool').length, ok: document.querySelectorAll('.tool.ok').length})`);
-  check(
-    'agent finishes the task in its own tab while the user is on another tab',
-    !!done3 && st3 === '{"ad":"Ada","sayac":"1","sehir":"ank","ok":true}' && user3 === '{"ad":"","sayac":"0"}' && (await userActive()) && ui3.tools === ui3.ok,
-    `${st3} user=${user3} ui=${JSON.stringify(ui3)}`,
-  );
-  check('panel tab chip shows the working tab during the run', chipWorking === 'Omni Test Page', String(chipWorking));
-  const g3 = await groupOf(tabId);
-  check('group marked done after the run (task-specific title)', g3?.title === 'Formu doldur ✓' && g3?.color === 'green', JSON.stringify(g3));
 
   // ---- Task-specific tab groups & no duplicate tab for existing task/URL
   const tRun1 = await c.eval(panel, `chrome.runtime.sendMessage({type:'run-begin', run:'taskA1', task:'Fiyat Araştırma', url:'http://127.0.0.1:18999/page?taskA'})`);
@@ -362,7 +293,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('tab_manage mute works', !r.isError && /Muted/.test(r.content[0].text), r.content[0].text);
   await tool('tab_manage', { action: 'unmute' });
   r = await tool('tab_groups', { action: 'list' });
-  check('tab_groups list works', !r.isError && /Formu doldur/.test(r.content[0].text), r.content[0].text.slice(0, 120));
+  check('tab_groups list works', !r.isError && /Group \d+ \[win \d+\] "[^"]*" color=\w+/.test(r.content[0].text), r.content[0].text.slice(0, 120));
   r = await tool('windows', { action: 'list' });
   check('windows list works', !r.isError && /Window \d+/.test(r.content[0].text), r.content[0].text.slice(0, 120));
   r = await tool('bookmarks', { action: 'create', title: 'Omni E2E Bookmark', url: 'http://127.0.0.1:18999/page' });
@@ -580,60 +511,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
     }),
   );
 
-  // ---- R2/R3 Sidepanel API run: non-blocking guidanceQueue from sidepanel + in-page notch
-  await fetch('http://127.0.0.1:18999/log/reset');
-  await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.activeProfileId='p1'; settings.permissionMode='auto'; return chrome.storage.local.set({settings})})`);
-  await c.send('Page.reload', {}, panel);
-  await sleep(1200);
-  await waitFor(() => c.eval(panel, `document.getElementById('modelName').textContent === 'mock-gpt'`));
-  await c.eval(panel, `document.getElementById('newChatBtn').click(); 1`);
-  await c.eval(panel, `chrome.tabs.update(${tabId}, {url:'http://127.0.0.1:18999/feedback', active:true}).then(()=>1)`);
-  await sleep(800);
-  await c.eval(panel, `document.getElementById('input').value='Yönlendirme testi'; document.getElementById('sendBtn').click(); 1`);
-  const apiStarted = await waitFor(() => c.eval(panel, `document.getElementById('sendBtn').classList.contains('stop')`), 5000, 50);
-  await waitFor(
-    () =>
-      c.eval(
-        panel,
-        `chrome.scripting.executeScript({target:{tabId:${tabId}},world:'ISOLATED',func:()=>!!window.__omniOverlay?.fbIn}).then(r=>r[0]?.result)`,
-      ),
-    5000,
-    50,
-  );
-  // Submit non-blocking guidance from sidepanel (#input + Enter) AND from in-page notch (fbIn + fbSend)
-  const guideUiCheck = await c.eval(
-    panel,
-    `(() => {
-      const inp = document.getElementById('input');
-      inp.value = 'Panel yönlendirmesi';
-      inp.dispatchEvent(new Event('input', { bubbles: true }));
-      const btnVisible = !document.getElementById('guideBtn').classList.contains('hidden');
-      inp.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true }));
-      return { btnVisible, stillRunning: document.getElementById('sendBtn').classList.contains('stop') };
-    })()`,
-  );
-  const notchApiCheck = await c.eval(
-    panel,
-    `chrome.scripting.executeScript({
-      target: { tabId: ${tabId} },
-      world: 'ISOLATED',
-      func: () => {
-        const o = window.__omniOverlay;
-        if (!o?.fbIn) return { ok: false };
-        o.fbIn.value = 'Notch yönlendirmesi';
-        o.fbIn.dispatchEvent(new KeyboardEvent('keydown', { key: 'a', bubbles: true }));
-        o.fbSend.click();
-        return { ok: true };
-      }
-    }).then(r => r[0]?.result)`,
-  );
-  const hostKeysAfterNotch = await c.eval(page, `document.getElementById('hostKeyLog')?.textContent || ''`);
-  const guidanceDone = await waitFor(() => c.eval(panel, `document.body.innerText.includes('GUIDANCE_OK') && !document.getElementById('sendBtn').classList.contains('stop')`), 20000);
-  check(
-    'sidepanel API run accepts non-blocking guidance from sidepanel and in-page notch without stopping',
-    !!apiStarted && guideUiCheck.btnVisible && guideUiCheck.stillRunning && notchApiCheck?.ok && hostKeysAfterNotch === '' && !!guidanceDone,
-    JSON.stringify({ guideUiCheck, notchApiCheck, hostKeysAfterNotch, guidanceDone: !!guidanceDone }),
-  );
+  // (Guidance from the panel and the in-page notch now reaches agents over MCP; see tests/screen-watch.js.)
   await tool('navigate', { url: 'http://127.0.0.1:18999/page' });
 
   // ---- MCP bridge: real MCP stdio client -> server.js -> extension -> page
@@ -921,7 +799,7 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   );
 
   // Language: English by default in this (en-US) Chrome, Turkish when chosen, then back.
-  const langOf = () => c.eval(panel, `[document.querySelector('[data-i18n="set.title"]').textContent, document.getElementById('input').placeholder.slice(0, 12), document.documentElement.lang].join('|')`);
+  const langOf = () => c.eval(panel, `[document.querySelector('[data-i18n="set.title"]').textContent, document.getElementById('settingsBtn').title, document.documentElement.lang].join('|')`);
   const setLangUi = (v) => c.eval(panel, `(async()=>{const s=document.getElementById('setLanguage'); s.value='${v}'; s.dispatchEvent(new Event('change')); await new Promise(r=>setTimeout(r,300)); return 1})()`);
   const autoUi = await langOf(); // follows this Chrome's UI language
   await setLangUi('en');
@@ -930,17 +808,17 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   const trUi = await langOf();
   await setLangUi('auto');
   const backUi = await langOf();
-  check('UI language switch (en / tr / auto)', enUi === 'Settings|Give Omni a |en' && trUi === "Ayarlar|Omni'ye bir |tr" && backUi === autoUi, `${autoUi} / ${enUi} / ${trUi} / ${backUi}`);
+  check('UI language switch (en / tr / auto)', /^Settings\|[^|]+\|en$/.test(enUi) && /^Ayarlar\|[^|]+\|tr$/.test(trUi) && enUi !== trUi && backUi === autoUi, `${autoUi} / ${enUi} / ${trUi} / ${backUi}`);
 
   mcp.kill();
   mcp2.kill();
   // screenshot of the panel UI for review
   await c.send('Target.activateTarget', { targetId: panelTarget });
   await c.send('Emulation.setDeviceMetricsOverride', { width: 420, height: 900, deviceScaleFactor: 1, mobile: false }, panel);
-  await c.eval(panel, `document.getElementById('chat').scrollTop = 0; 1`);
+  await c.eval(panel, `(document.querySelector('main') || document.scrollingElement).scrollTop = 0; 1`);
   const shot = await c.send('Page.captureScreenshot', { format: 'png' }, panel);
   fs.writeFileSync(path.join(os.tmpdir(), 'omni-panel.png'), Buffer.from(shot.data, 'base64'));
-  await c.eval(panel, `document.getElementById('chat').scrollTop = 99999; 1`);
+  await c.eval(panel, `(document.querySelector('main') || document.scrollingElement).scrollTop = 99999; 1`);
   const shot2 = await c.send('Page.captureScreenshot', { format: 'png' }, panel);
   fs.writeFileSync(path.join(os.tmpdir(), 'omni-panel2.png'), Buffer.from(shot2.data, 'base64'));
   await c.eval(panel, `document.getElementById('settingsBtn').click(); 1`);
