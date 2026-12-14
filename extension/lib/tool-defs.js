@@ -51,10 +51,13 @@ export const TOOL_DEFS = [
     risk: 'read',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
     description:
-      'Take a screenshot of the visible part of the tab (activates the tab if needed). Image pixel coordinates are what click/hover/scroll accept in "coordinate".',
+      'Take a screenshot of the visible part of the tab (activates the tab if needed). Clickable elements are outlined in pink and labeled with their ref (e.g. e12): pass that label as "ref" to click/type/hover — refs keep working after scrolling. Image pixel coordinates are what click/hover/scroll accept in "coordinate".',
     input_schema: {
       type: 'object',
-      properties: { tabId: { type: 'integer' } },
+      properties: {
+        tabId: { type: 'integer' },
+        labels: { type: 'boolean', description: 'Draw ref labels on clickable elements (default true). Set false for a clean image.' },
+      },
     },
   },
   {
@@ -62,7 +65,7 @@ export const TOOL_DEFS = [
     risk: 'action',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
     description:
-      'Click an element. Give either "ref" (from read_page/find, preferred) or "coordinate" [x, y] in screenshot pixels. Uses real (trusted) mouse events.',
+      'Click an element. Give either "ref" (preferred: the pink label on a screenshot, or a ref from read_page/find — it keeps working after scrolling) or "coordinate" [x, y] in pixels of your latest screenshot. Uses real (trusted) mouse events. The result says what changed ([PAGE CHANGE]) or warns that nothing did ([NO VISIBLE CHANGE]), and includes a screenshot of the outcome.',
     input_schema: {
       type: 'object',
       properties: {
@@ -80,7 +83,7 @@ export const TOOL_DEFS = [
     risk: 'action',
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description:
-      'Type text. If "ref" is given the element is focused (clicked) first; set clear=true to replace existing content. Without ref, types into the currently focused element. Does not press Enter; use the key tool for that.',
+      'Type text. If "ref" is given the element is focused (clicked) first; set clear=true to replace existing content. Without ref, types into the currently focused element (refused if the user moved the focus since your previous step). Does not press Enter; use the key tool for that.',
     input_schema: {
       type: 'object',
       properties: {
@@ -459,11 +462,23 @@ export const TOOL_DEFS = [
     risk: 'read',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: false, openWorldHint: false },
     description:
-      'Send a short live progress message to the user while you work (like a chat update): it appears instantly in the Omni side panel and on the working tab. Use it before and after meaningful steps, e.g. "Opening the cart to check the total" or "Found 3 matching flights; the cheapest is 1.240 TL". One or two sentences, in the user\'s language. Returns any feedback the user queued.',
+      'Send a short live progress message to the user while you work (like a chat update): it appears instantly in the Omni side panel and on the working tab. Use it before and after meaningful steps, e.g. "Opening the cart to check the total" or "Found 3 matching flights; the cheapest is 1.240 TL". One or two sentences, in the user\'s language. For multi-step tasks also pass "plan" (the whole checklist with each step\'s status): it is shown in the panel and returned by agent_status, so you can recover where you were. Returns any feedback the user queued.',
     input_schema: {
       type: 'object',
       properties: {
         message: { type: 'string', description: 'What you are doing now, what you just found, or what you will do next.' },
+        plan: {
+          type: 'array',
+          description: 'Optional full task checklist, e.g. [{"step":"Search flights","status":"done"},{"step":"Compare prices","status":"doing"},{"step":"Report the cheapest","status":"todo"}].',
+          items: {
+            type: 'object',
+            properties: {
+              step: { type: 'string' },
+              status: { type: 'string', enum: ['done', 'doing', 'todo'] },
+            },
+            required: ['step'],
+          },
+        },
         tabId: { type: 'integer', description: 'Tab to show it on (default: your working tab).' },
       },
       required: ['message'],
@@ -505,11 +520,17 @@ export const TOOL_DEFS = [
     name: 'wait',
     risk: 'read',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    description: 'Wait N seconds (max 30) for the page to settle.',
+    description:
+      'Wait for the page. With until_text / until_text_gone / until_url it returns as soon as the condition is true (checked every 0.3s; "seconds" is then the maximum, default 10) and attaches a screenshot; otherwise it simply waits "seconds" (max 30).',
     input_schema: {
       type: 'object',
-      properties: { seconds: { type: 'number' } },
-      required: ['seconds'],
+      properties: {
+        seconds: { type: 'number', description: 'Seconds to wait, or the maximum wait when a condition is given (max 30).' },
+        until_text: { type: 'string', description: 'Return once this text is visible on the page (case-insensitive).' },
+        until_text_gone: { type: 'string', description: 'Return once this text is no longer on the page (e.g. "Loading").' },
+        until_url: { type: 'string', description: 'Return once the tab URL contains this.' },
+        tabId: { type: 'integer' },
+      },
     },
   },
 ];

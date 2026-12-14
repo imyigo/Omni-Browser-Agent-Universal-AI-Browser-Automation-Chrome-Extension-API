@@ -15,6 +15,7 @@ import {
   resumeRun,
   tabForNotification,
   inspectTabObstacles,
+  normalizePlan,
 } from './lib/tools.js';
 import { needsApproval } from './lib/agent.js';
 import { loadSettings } from './lib/storage.js';
@@ -47,6 +48,7 @@ const extState = {
   obstacles: [],
   steps: [],
   feedback: [],
+  plan: null,
 };
 
 function obstacleLabel(kind) {
@@ -85,7 +87,7 @@ function sendWs(payload) {
 }
 
 function broadcastExtState() {
-  chrome.runtime.sendMessage({ type: 'ext-state', state: getExtStateSnapshotSync() }).catch(() => {});
+  chrome.runtime.sendMessage({ type: 'ext-state-update', state: getExtStateSnapshotSync() }).catch(() => {});
 }
 
 function getExtStateSnapshotSync() {
@@ -104,6 +106,7 @@ function getExtStateSnapshotSync() {
     obstacles: extState.obstacles.slice(),
     steps: extState.steps.slice(-MAX_EXT_STEPS),
     feedback: extState.feedback.slice(-20),
+    plan: extState.plan,
   };
 }
 
@@ -487,9 +490,19 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     chrome.action.setBadgeBackgroundColor({ color: '#16a34a' }).catch(() => {});
     return;
   }
-  if (msg.type === 'get-ext-state') {
+  if (msg.type === 'get-ext-state' || msg.type === 'ext-state-get') {
     buildExtStateSnapshot().then(sendResponse, () => sendResponse(getExtStateSnapshotSync()));
     return true;
+  }
+  if (msg.type === 'ext-state-clear') {
+    extState.steps = [];
+    extState.feedback = [];
+    extState.obstacles = [];
+    extState.plan = null;
+    extState.active = false;
+    broadcastExtState();
+    sendResponse({ ok: true });
+    return;
   }
   if (msg.type === 'toggle-pause-from-page') {
     (async () => {
@@ -608,7 +621,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     })().then(sendResponse, (e) => sendResponse({ ok: false, status: 'error', error: e?.message || 'Error' }));
     return true;
   }
-  if (msg.type === 'feedback-from-panel') {
+  if (msg.type === 'feedback-from-panel' || msg.type === 'send-feedback') {
     (async () => {
       const text = String(msg.text || '').trim().slice(0, 4000);
       if (!text) return { ok: false, status: 'error', error: 'Empty feedback' };
@@ -943,6 +956,12 @@ async function connectBridge() {
         const ids = Array.isArray(msg.ids) ? msg.ids : [];
         const deliveredAt = msg.deliveredAt || Date.now();
         for (const id of ids) recordFeedbackEntry({ id, status: 'delivered', deliveredAt });
+        if (msg.held?.name) {
+          // The bridge held the agent's next action back so it reads the message first: show that step too.
+          const hid = 'held_' + deliveredAt;
+          extState.steps.push({ id: hid, call: { id: hid, name: String(msg.held.name), input: msg.held.input || {} }, ok: false, ms: 0, watch: 'held' });
+          if (extState.steps.length > MAX_EXT_STEPS) extState.steps.shift();
+        }
         chrome.runtime
           .sendMessage({
             type: 'feedback-status',
@@ -1311,6 +1330,10 @@ async function handleCall(sock, msg) {
       const stepCall = { id: msg.id, name: msg.name, input: msg.input || {} };
       extState.steps.push({ id: msg.id, call: stepCall, ok: undefined, ms: null });
       if (extState.steps.length > MAX_EXT_STEPS) extState.steps.shift();
+      if (msg.name === 'update_user') {
+        const plan = normalizePlan(msg.input?.plan);
+        if (plan) extState.plan = plan;
+      }
       if (!extRuns.has(ctx.run) && Number.isInteger(tabId)) {
         extRuns.set(ctx.run, {
           run: ctx.run,
@@ -1349,6 +1372,7 @@ async function handleCall(sock, msg) {
           call: stepCall,
         })
         .catch(() => {});
+      broadcastExtState();
     }
   }
   if (run) {
@@ -1378,6 +1402,8 @@ async function handleCall(sock, msg) {
       // Screen-watch findings (user scrolled/clicked, stale screenshot) are shown on the step in the panel.
       const resText = (result?.content || []).filter((c) => c.type === 'text').map((c) => c.text).join('\n');
       if (/\[STALE COORDINATES\]/.test(resText)) hit.watch = 'stale';
+      else if (/\[ACTION NOT PERFORMED/.test(resText)) hit.watch = 'held';
+      else if (/\[NO VISIBLE CHANGE\]/.test(resText)) hit.watch = 'nochange';
       else if (/\[SCREEN WATCH\]/.test(resText)) hit.watch = 'changed';
     }
     const detectedObs = detectObstaclesFromResult(result);
@@ -1419,6 +1445,7 @@ async function handleCall(sock, msg) {
         obstacles: detectedObs || extState.obstacles,
       })
       .catch(() => {});
+    broadcastExtState();
   }
   if (sock.readyState === WebSocket.OPEN) sock.send(JSON.stringify({ type: 'result', id: msg.id, result }));
   broadcast();

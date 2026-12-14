@@ -284,9 +284,30 @@ button{width:300px;height:80px}</style></head><body>
 ${Array.from({ length: 40 }, (_, i) => `<div class="row"><button id="b${i}" onclick="document.title='clicked ${i}'">Button ${i}</button></div>`).join('')}
 </body></html>`;
 
+// Actions with known effects, for the screen-watch suite.
+const EFFECTS_PAGE = `<!doctype html><html><head><meta charset="utf-8"><title>Effects</title>
+<style>body{font:16px sans-serif;margin:16px} button,input,select{margin:6px;height:34px;font-size:15px} #cv{border:1px solid #999;display:block;margin:8px 6px}
+#modal{position:fixed;top:120px;left:380px;width:320px;height:120px;background:#fff;border:2px solid #333;padding:12px}</style></head><body>
+<h1>Effects</h1>
+<button id="slow" onclick="setTimeout(()=>{const p=document.createElement('p');p.textContent='Sepete eklendi: 3 ürün';document.getElementById('out').appendChild(p)},700)">Sepete ekle</button>
+<button id="noop">Hiçbir şey</button>
+<label><input type="checkbox" id="cb"> Kabul</label>
+<button id="dlg" onclick="document.getElementById('modal').hidden=false">Pencere aç</button>
+<a id="nt" href="/long" target="_blank">Yeni sekme</a>
+<button id="later" onclick="setTimeout(()=>{document.getElementById('late').textContent='Rapor hazır'},1500)">Rapor oluştur</button>
+<div id="re"><button id="rebtn">Yeniden çiz</button></div>
+<input id="rev" placeholder="Geri alan alan" oninput="this.value=''">
+<input id="f1" placeholder="Ad"> <input id="f2" placeholder="Soyad">
+<canvas id="cv" width="300" height="120"></canvas>
+<div id="out"></div><p id="late"></p>
+<div id="modal" role="dialog" aria-label="Onay penceresi" hidden>Emin misiniz? <button onclick="this.parentNode.hidden=true">Kapat</button></div>
+<script>let n=0;const cv=document.getElementById('cv');cv.onclick=()=>{const g=cv.getContext('2d');g.fillStyle='#c00';g.fillRect(10+(n%8)*34,20,28,60);n++;};</script>
+</body></html>`;
+
 const ROUTES_18999 = {
   '/page': PAGE,
   '/long': LONG_PAGE,
+  '/effects': EFFECTS_PAGE,
   '/iframes': IFRAMES_PAGE,
   '/iframe-same': IFRAME_SAME,
   '/iframe-nested-inner': IFRAME_NESTED_INNER,

@@ -163,6 +163,7 @@ const extState = {
   state: 'idle',
   obstacles: [],
   feedback: [],
+  plan: null,
 };
 
 function applyExtStateSnapshot(snap) {
@@ -177,6 +178,7 @@ function applyExtStateSnapshot(snap) {
   extState.obstacles = Array.isArray(snap.obstacles) ? snap.obstacles : [];
   if (Array.isArray(snap.steps)) extState.steps = snap.steps;
   if (Array.isArray(snap.feedback)) extState.feedback = snap.feedback;
+  extState.plan = Array.isArray(snap.plan) ? snap.plan : null;
   renderExtDock();
   refreshTab();
 }
@@ -192,7 +194,7 @@ function renderExtDock() {
   const dock = $('extAgentDock');
   const hero = $('readyCard');
   if (!dock) return;
-  const hasContent = extState.steps.length > 0 || extState.obstacles.length > 0 || extState.feedback.length > 0 || extState.active;
+  const hasContent = extState.steps.length > 0 || extState.obstacles.length > 0 || extState.feedback.length > 0 || extState.active || !!extState.plan;
   dock.classList.toggle('hidden', !hasContent);
   if (hero) hero.classList.toggle('hidden', hasContent);
   if (!hasContent) return;
@@ -259,6 +261,7 @@ function renderExtDock() {
     extState.steps = [];
     extState.feedback = [];
     extState.obstacles = [];
+    extState.plan = null;
     extState.active = false;
     await chrome.runtime.sendMessage({ type: 'ext-state-clear' }).catch(() => {});
     renderExtDock();
@@ -309,6 +312,19 @@ function renderExtDock() {
     dock.appendChild(fbList);
   }
 
+  if (extState.plan?.length) {
+    // The agent's own checklist (update_user plan): what is done, what it is doing, what is left.
+    const planBox = el('div', 'ext-plan');
+    const doneN = extState.plan.filter((p) => p.status === 'done').length;
+    planBox.innerHTML = `<div class="ext-plan-head">${escapeHtml(t('ext.plan'))} <span>${doneN}/${extState.plan.length}</span></div>`;
+    for (const p of extState.plan) {
+      const row = el('div', 'ext-plan-item ' + p.status);
+      row.innerHTML = `<span class="ext-plan-mark">${p.status === 'done' ? '✓' : p.status === 'doing' ? '▶' : '○'}</span><span>${escapeHtml(p.step)}</span>`;
+      planBox.appendChild(row);
+    }
+    dock.appendChild(planBox);
+  }
+
   const list = el('div', 'ext-dock-steps');
   for (const s of extState.steps.slice(-12).reverse()) {
     if (s.call?.name === 'update_user') {
@@ -320,8 +336,9 @@ function renderExtDock() {
     }
     const [verb, sub] = toolLabel(s.call);
     const row = el('div', 'ext-step' + (s.watch ? ' watch ' + s.watch : ''));
-    const watchTag = s.watch ? `<span class="ext-watch">${escapeHtml(s.watch === 'stale' ? t('ext.watchStale') : t('ext.watchChanged'))}</span>` : '';
-    row.innerHTML = `<span>${s.ok === undefined ? '⏳' : s.ok ? '✓' : s.watch === 'stale' ? '↻' : '✗'}</span><b>${escapeHtml(verb)}</b><span>${escapeHtml(sub || '')}</span>${watchTag}${s.ms != null ? `<span class="ms">${s.ms}ms</span>` : ''}`;
+    const watchLabel = { stale: 'ext.watchStale', changed: 'ext.watchChanged', nochange: 'ext.watchNoChange', held: 'ext.watchHeld' }[s.watch];
+    const watchTag = watchLabel ? `<span class="ext-watch">${escapeHtml(t(watchLabel))}</span>` : '';
+    row.innerHTML = `<span>${s.ok === undefined ? '⏳' : s.ok ? '✓' : s.watch === 'stale' || s.watch === 'held' ? '↻' : '✗'}</span><b>${escapeHtml(verb)}</b><span>${escapeHtml(sub || '')}</span>${watchTag}${s.ms != null ? `<span class="ms">${s.ms}ms</span>` : ''}`;
     list.appendChild(row);
   }
   dock.appendChild(list);
