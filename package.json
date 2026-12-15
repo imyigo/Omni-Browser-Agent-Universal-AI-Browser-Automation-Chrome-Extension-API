@@ -1,6 +1,6 @@
 {
   "name": "omni-browser-agent",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "Bridge for the Omni Browser Agent Chrome extension: MCP server so any AI tool (Claude Code, Codex, Cursor, Antigravity…) can drive your Chrome, plus local AI mode without API keys.",
   "bin": {
     "omni-browser-agent": "mcp/server.js"

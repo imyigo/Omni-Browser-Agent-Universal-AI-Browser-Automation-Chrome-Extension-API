@@ -1,7 +1,7 @@
 {
   "extName": { "message": "Omni Browser Agent: Her Modelle AI Tarayıcı Otomasyonu" },
   "extShortName": { "message": "Omni Agent" },
-  "extDescription": { "message": "Yan panelde AI ajanı: her modelle gezinir, tıklar, form doldurur. Bulut API, yerel AI ya da Claude Code gibi MCP araçlarıyla." },
+  "extDescription": { "message": "Antigravity, Claude Code, Cursor gibi AI uygulamaları gerçek Chrome'unu MCP ile kullansın; her adımı görürsün, kontrol sende." },
   "actionTitle": { "message": "Omni Browser Agent'ı aç" },
   "cmdOpen": { "message": "Omni panelini aç" }
 }

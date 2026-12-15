@@ -12,29 +12,36 @@ Derleme adımı ve bağımlılık yok: eklenti saf JavaScript (Manifest V3), kö
 🇬🇧 [English README](README.md)
 
 ## 1. Eklentiyi kur
+```bash
+git clone https://github.com/imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API.git omni-agent
+```
+- **Kaynaktan:** `chrome://extensions` adresini aç, **Geliştirici modu**nu aç, **Paketlenmemiş öğe yükle** ile `omni-agent/extension` klasörünü seç.
 - **Chrome Web Mağazası:** yakında.
-- **Kaynaktan:** `chrome://extensions` adresini aç, **Geliştirici modu**nu aç, **Paketlenmemiş öğe yükle** ile `extension` klasörünü seç.
 
 Paneli araç çubuğu simgesiyle ya da **Alt+Shift+A** ile aç.
 
 ### Yan panel
 - **Yerel AI uygulamaları (MCP):** **Tara** bilgisayardaki AI uygulamalarını listeler; **Bağla** o uygulamanın MCP ayarına `omni-browser` ekler (tekrar tıklayınca kaldırır). Tarama için köprü gerekir (aşağıda); panel kurulum dosyasını da sunar.
 - **Canlı etkinlik:** ajan çalışırken panel kimin çalıştığını, adımlarını, mesajlarını (`update_user`) ve planını gösterir; **Duraklat**, **Durdur** düğmeleri ve bir mesaj kutusu vardır. **Çalışılan sekme** kartı ajanın işlem yaptığı sekmeyi (başlık, site, şu an baktığın sekme olup olmadığı) **Sekmeye git** düğmesiyle, diğer sekmelerini de küçük etiketler olarak gösterir.
+- **Sağ tık → Ajana gönder:** sayfada bir metin seçip Chrome'da çalışan ajana gönder; mesaj kutusuna yazmışsın gibi ulaşır.
 - **Bağlı tarayıcılar** ve **Ayarlar** (tarayıcı adı, dil, imleç, her işlemden sonra ekran görüntüsü, insan hızı, arka planda çalışma, sekme grupları).
 
 ## 2. Köprüyü çalıştır
-
+Köprü, MCP ile bağlı bir AI uygulaması açılınca kendiliğinden başlar. Tek başına çalıştırmak için:
 ```bash
-npx omni-browser-agent
+node omni-agent/mcp/server.js
 ```
-Repo klonundan çalıştırmak için: `node mcp/server.js broker`. Panel kendiliğinden bağlanır; başlıktaki nokta yeşile döner, rozette **MCP** yazar.
+Klon olmadan: `npx -y github:imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API` (paket npm'de yayınlı değil, bu yüzden `npx omni-browser-agent` çalışmaz). Paneldeki **Kurulum dosyasını indir** düğmesi köprüyü bilgisayarla birlikte açılan bir arka plan hizmeti olarak kurar.
+
+Panel kendiliğinden bağlanır; başlıktaki nokta yeşile döner, rozette **MCP** yazar. Komutlar (`omni-agent` klasöründe çalıştır):
 
 | Komut | Ne yapar |
 |---|---|
-| `npx omni-browser-agent agents` | Bilgisayardaki AI uygulamalarını listeler |
-| `npx omni-browser-agent trust <eklenti-kimliği>` | Mağazadan kurulan eklentiyi token'sız eşleştirir (kimlik Ayarlar'ın en altında yazar) |
-| `npx omni-browser-agent token` | Uzak tarayıcı ve HTTP API için token |
-| `npx omni-browser-agent reload` | Bağlı tarayıcılardaki eklentiyi yeniden yükler (geliştirme için) |
+| `node mcp/server.js agents` | Bilgisayardaki AI uygulamalarını listeler |
+| `node mcp/server.js trust <eklenti-kimliği>` | Mağazadan kurulan eklentiyi token'sız eşleştirir (kimlik Ayarlar'ın en altında yazar) |
+| `node mcp/server.js token` | Uzak tarayıcı ve HTTP API için token |
+| `node mcp/server.js reload` | Bağlı tarayıcılardaki eklentiyi yeniden yükler |
+| `node mcp/server.js install [eklenti-kimliği]` / `uninstall` | Arka plan hizmetini kurar ya da kaldırır (bu klasördeki köprüyü çalıştırır) |
 
 Bu repodan paketlenmemiş olarak yüklenen eklentiyi köprü kimliğinden ve `chrome-extension://` kaynağından kendisi tanır; aynı bilgisayarda token gerekmez.
 
@@ -74,28 +81,28 @@ Ayarlar → **Bu tarayıcı · Yönlendirici** kartında:
 - Sen sekmede çözersin. Ajan `wait_for_handoff` kullanıyorsa doğrulama kalkar kalkmaz kendiliğinden devam eder; panelde ya da sayfada **Tamam / Devam Et**'e de basabilirsin.
 
 ## 3. Harici AI araçlarını bağla (MCP)
+En kolayı: yan panel → **Yerel AI uygulamaları** → uygulamanın yanındaki **Bağla**. Elle yapmak için uygulamayı `omni-agent` klasöründeki `mcp/server.js` dosyasına yönlendir (tam yolunu yaz):
 
 **Claude Code**
 ```bash
-claude mcp add omni-browser -- npx -y omni-browser-agent
+claude mcp add omni-browser -- node /yol/omni-agent/mcp/server.js
 ```
 
 **Codex** (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.omni-browser]
-command = "npx"
-args = ["-y", "omni-browser-agent"]
+command = "node"
+args = ["/yol/omni-agent/mcp/server.js"]
 ```
 
-**Cursor / Claude Desktop / Antigravity / Gemini CLI / Windsurf** (`mcpServers` JSON)
+**Cursor / Claude Desktop / Antigravity / Gemini CLI / Windsurf** (`mcpServers` JSON; Antigravity: `~/.gemini/antigravity/mcp_config.json`)
 ```json
 {
   "mcpServers": {
-    "omni-browser": { "command": "npx", "args": ["-y", "omni-browser-agent"] }
+    "omni-browser": { "command": "node", "args": ["/yol/omni-agent/mcp/server.js"] }
   }
 }
 ```
-Repo klonundan çalıştırmak için `"command": "node", "args": ["/yol/omni-agent/mcp/server.js"]` kullan.
 
 - **Aynı anda birden fazla araç:** İlk başlayan süreç `127.0.0.1:17333` portunu alır ve aracı (broker) olur, diğerleri onun üzerinden aktarır. O kapanırsa yerini başka biri alır.
 - **Birden fazla tarayıcı veya profil:** Her biri kendi adıyla bağlanır; seçim `browsers_list` ve `browser_select` ile yapılır. Varsayılan olarak en son kullanılan tarayıcı seçilir.
@@ -108,6 +115,18 @@ Uç noktalar: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST
 - HTTP istekleri ve diğer MCP süreçleri token ister. Eklenti bağlantısı yalnızca güvenilir eklenti kimlikleri için token'sız kabul edilir.
 - Web kaynaklı (`http/https` `Origin` taşıyan) istekler reddedilir; böylece web siteleri köprüne ulaşamaz.
 - Başka bir bilgisayardaki tarayıcı için SSH tüneli öner: `ssh -L 17333:127.0.0.1:17333 sunucu`. Zorunluysa `OMNI_HOST=0.0.0.0` ile açabilirsin; bu durumda tek koruma token olur.
+
+## Güncelleme
+```bash
+cd omni-agent
+git pull
+```
+Sonra:
+1. **Eklentiyi yeniden yükle:** `chrome://extensions` → Omni Browser Agent'taki yenile düğmesi (ya da köprü çalışırken `node mcp/server.js reload`). Klasörü yerinde güncelle: Chrome paketlenmemiş bir eklentinin kimliğini klasöründen üretir, başka klasörden yüklenen kopya yeni ayarlarla sıfırdan başlar.
+2. **Köprüyü yeniden başlat:** AI uygulamandaki `omni-browser` MCP sunucusunu yeniden başlat (ya da uygulamayı yeniden aç). Arka plan hizmetini kurduysan `node mcp/server.js install` komutunu yeniden çalıştır; Windows'ta önce eski `node … server.js` sürecini (Görev Yöneticisi) kapat, çünkü eski köprü kapanana kadar portu tutar.
+3. **Kontrol et:** `curl -s http://127.0.0.1:17333/health` köprünün `version` bilgisini, `browsers_list` aracı ve paneldeki tarayıcı listesi de eklentinin sürümünü gösterir. İkisi de `extension/manifest.json` ile aynı olmalı.
+
+AI uygulamanın MCP ayarı `npx …` ya da `~/.omni-browser-agent/runtime` içindeki bir kopyayı çalıştırıyorsa bunu `node /yol/omni-agent/mcp/server.js` olarak değiştir; yoksa uygulama eski köprüyü başlatmaya devam eder.
 
 ## Araçlar
 Sayfa: `read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `drag`, `upload_file`, `dismiss_popups`, `dialog`, `navigate`, `wait`, `javascript`, `read_console`, `read_network`.

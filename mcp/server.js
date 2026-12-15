@@ -3,7 +3,7 @@
 /*
  * Omni Browser Agent — MCP server + local broker (zero dependencies, Node >= 22).
  *
- *   npx omni-browser-agent    in a terminal: run the bridge; when launched by an AI tool: MCP server over stdio
+ *   node mcp/server.js        in a terminal: run the bridge; when launched by an AI tool: MCP server over stdio
  *   node server.js            MCP server over stdio (what Claude Code / Codex / Cursor / Antigravity launch)
  *   node server.js broker     only the broker (HTTP + WebSocket), for HTTP clients or always-on use
  *   node server.js token      print the token (only needed for HTTP clients and remote browsers)
@@ -35,7 +35,7 @@ const { upgradeWebSocket } = require('./ws-server');
 const { detectAgents, runLocalAgent, loginCommand, launchLogin, configureMcpApp } = require('./local-agents');
 const { DESKTOP_TOOL_DEFS, executeDesktopTool } = require('./desktop');
 
-const VERSION = '1.4.0';
+const VERSION = '1.4.1';
 const PORT = Number(process.env.OMNI_PORT || 17333);
 const HOST = process.env.OMNI_HOST || '127.0.0.1';
 const CONFIG_DIR = path.join(os.homedir(), '.omni-browser-agent');
@@ -1797,10 +1797,12 @@ function enrichedPath() {
 function copyRuntimeToConfigDir() {
   const dstRoot = path.join(CONFIG_DIR, 'runtime');
   const srcRoot = path.resolve(__dirname, '..');
+  // Every bridge module (server.js requires ws-server, local-agents and desktop), plus the tool list.
   const files = [
-    ['mcp', 'server.js'],
-    ['mcp', 'ws-server.js'],
-    ['mcp', 'local-agents.js'],
+    ...fs
+      .readdirSync(path.join(srcRoot, 'mcp'))
+      .filter((f) => f.endsWith('.js'))
+      .map((f) => ['mcp', f]),
     ['extension', 'package.json'],
     ['extension', 'lib', 'tool-defs.js'],
   ];
@@ -1904,7 +1906,9 @@ WantedBy=default.target
     fs.writeFileSync(unitPath, unit, 'utf8');
     try {
       execFileSync('systemctl', ['--user', 'daemon-reload'], { stdio: 'ignore' });
-      execFileSync('systemctl', ['--user', 'enable', '--now', 'omni-browser-agent.service'], { stdio: 'inherit' });
+      execFileSync('systemctl', ['--user', 'enable', 'omni-browser-agent.service'], { stdio: 'inherit' });
+      // restart (not just start): a reinstall after an update must replace the bridge that is already running.
+      execFileSync('systemctl', ['--user', 'restart', 'omni-browser-agent.service'], { stdio: 'inherit' });
     } catch {
       spawn(args[0], args.slice(1), { detached: true, stdio: 'ignore' }).unref();
     }
@@ -1995,7 +1999,7 @@ if (cmd === 'token') {
 } else if (cmd === '--help' || cmd === '-h') {
   process.stdout.write('Usage: node server.js [install [extId]|uninstall|token|broker|agents|login <agent>|trust <id>|reload]\n');
 } else if (!cmd && process.stdin.isTTY) {
-  // Started by a person in a terminal (e.g. `npx omni-browser-agent`): run the bridge and say so.
+  // Started by a person in a terminal (e.g. `node mcp/server.js`): run the bridge and say so.
   ensureTransport().then(() => {
     if (mode !== 'broker') {
       console.log(`Omni bridge is already running on port ${PORT}.`);

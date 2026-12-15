@@ -394,7 +394,7 @@ async function detectAgents(force = false) {
       if (!bin) return;
       const [ver, login] = await Promise.all([version(bin), loginStatus(id, bin)]);
       const needLogin = login && !login.loggedIn;
-      const note = needLogin ? `Not signed in: run "npx omni-browser-agent login ${id}" once.` : a.note;
+      const note = needLogin ? `Not signed in: run "node mcp/server.js login ${id}" once.` : a.note;
       list.push({ id, name: a.name, mode: 'local', path: bin, version: ver, models: a.models, note, noteKey: needLogin ? 'note.login' : a.noteKey, loggedIn: login ? login.loggedIn : null });
     }),
   );
@@ -598,7 +598,7 @@ function runLocalAgent({ agent, model, prompt, sessionId, system, history, env }
   child.on('close', (code) => {
     let error = state.error;
     if (stopped) error = 'Durduruldu.';
-    else if (error && /not logged in|please run \/login|login required|authenticat/i.test(error)) error = `${def.name} is not signed in on this computer. Run "npx omni-browser-agent login ${agent}" once in a terminal and sign in with your account.`;
+    else if (error && /not logged in|please run \/login|login required|authenticat/i.test(error)) error = `${def.name} is not signed in on this computer. Run "node mcp/server.js login ${agent}" once in a terminal and sign in with your account.`;
     else if (!error && code && code !== 0) error = (stderr.trim().split('\n').slice(-4).join('\n') || `${def.name} exited with code ${code}.`).slice(0, 800);
     emit({ kind: 'done', sessionId: state.sessionId, usage: state.usage, cost: state.cost, error: error || null });
   });

@@ -514,6 +514,10 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   // (Guidance from the panel and the in-page notch now reaches agents over MCP; see tests/screen-watch.js.)
   await tool('navigate', { url: 'http://127.0.0.1:18999/page' });
 
+  // Right-click "Send to the agent" with no agent working: nothing is queued for nobody, the user is told.
+  const ctxNoAgent = await c.eval(panel, `chrome.runtime.sendMessage({type:'debug-ctx-send', tabId:${tabId}, text:'merhaba'})`);
+  check('right-click send without a working agent says so instead of queueing', ctxNoAgent?.status === 'no-agent', JSON.stringify(ctxNoAgent));
+
   // ---- MCP bridge: real MCP stdio client -> server.js -> extension -> page
   const token = require('child_process').execFileSync('node', [MCP, 'token']).toString().trim();
   await c.eval(panel, `chrome.storage.local.get('settings').then(({settings})=>{settings.mcp={enabled:true,url:'ws://127.0.0.1:17399/extension',token:${JSON.stringify(token)},label:'E2E Chrome'}; return chrome.storage.local.set({settings})}).then(()=>chrome.runtime.sendMessage({type:'settings-changed'}))`);
@@ -584,6 +588,25 @@ async function waitFor(fn, timeout = 20000, step = 250) {
   check('second MCP client relays via broker', relayOk);
   const badge = await c.eval(panel, `chrome.runtime.sendMessage({type:'bridge-status'}).then(s=>s.state+' '+s.activity.length)`);
   check('panel sees bridge status + activity', /^on [1-9]/.test(badge), badge);
+
+  // First-run page (opened on install) follows the bridge and offers the MCP apps, never the old API-key setup.
+  const setupT = (await c.send('Target.getTargets')).targetInfos.find((x) => x.type === 'page' && x.url.includes(`${extId}/setup.html`));
+  let setupView = null;
+  if (setupT) {
+    const setupS = await attach(c, setupT.targetId);
+    setupView = await waitFor(async () => {
+      const v = await c.eval(
+        setupS,
+        `({ installHidden: document.getElementById('installBlock').classList.contains('hidden'), dot: document.getElementById('dot').className, apps: document.getElementById('agentsTitle').textContent, list: document.getElementById('agentsList').innerText, text: document.body.innerText })`,
+      );
+      return v.installHidden && !/…|Scanning|Taranıyor/.test(v.list) && v;
+    }, 15000, 300);
+  }
+  check(
+    'setup page turns green with the bridge and lists MCP apps (no API-key hint)',
+    !!setupView && /\bon\b/.test(setupView.dot) && /MCP/.test(setupView.apps) && !/API/.test(setupView.text) && !/Install the bridge|köprüyü kur/.test(setupView.list),
+    JSON.stringify(setupView && { dot: setupView.dot, apps: setupView.apps, list: setupView.list.slice(0, 120) }),
+  );
 
   // ---- R2/R3 MCP Bi-directional Feedback, Pause/Resume, Handoff Done, Stop, and No-VDS check
   await rpc('tools/call', { name: 'navigate', arguments: { url: 'http://127.0.0.1:18999/feedback', tabId } });

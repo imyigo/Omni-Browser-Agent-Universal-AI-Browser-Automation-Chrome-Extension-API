@@ -137,6 +137,20 @@ async function lookUpTab(tabId) {
 }
 chrome.tabs.onRemoved.addListener((tabId) => {
   if (tabMeta.has(tabId)) tabMeta.set(tabId, null);
+  liveTab.delete(tabId);
+});
+// A tab's title and icon as they change: a run update can catch a new tab before its page has a title.
+const liveTab = new Map();
+const cleanTitle = (s) => String(s || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+chrome.tabs.onUpdated.addListener((tabId, info, tab) => {
+  if (!('title' in info || 'favIconUrl' in info || 'url' in info)) return;
+  const known = tabId === extState.tabId || tabMeta.get(tabId) || (Array.isArray(extState.tabs) && extState.tabs.some((x) => (x?.id ?? x) === tabId));
+  if (!known) return;
+  const fresh = { title: cleanTitle(tab.title || tab.url), url: tab.url || tab.pendingUrl || '', favIconUrl: tab.favIconUrl || '' };
+  liveTab.set(tabId, fresh);
+  const meta = tabMeta.get(tabId);
+  if (meta) tabMeta.set(tabId, { ...meta, ...fresh });
+  renderExtDock();
 });
 
 async function jumpToTab(tabId) {
@@ -160,6 +174,7 @@ function renderActiveRuns(list) {
   const bar = $('activeRunsBar');
   if (!bar) return;
   const items = Array.isArray(list) ? list : [];
+  lastRuns = items;
   syncExtTabsFromRuns(items);
   bar.classList.toggle('hidden', !items.length);
   bar.innerHTML = '';
@@ -176,7 +191,8 @@ function renderActiveRuns(list) {
   }
 }
 
-// The run list carries the agent's tabs with fresh titles: keep the dock's tab card in step with it.
+// The run list carries the agent's tabs with titles: keep the dock's tab card in step with it.
+let lastRuns = [];
 function syncExtTabsFromRuns(list) {
   if (!extState.run) return;
   const r = list.find((x) => x.run === extState.run);
@@ -225,7 +241,10 @@ function applyExtStateSnapshot(snap) {
   if (Array.isArray(snap.steps)) extState.steps = snap.steps;
   if (Array.isArray(snap.feedback)) extState.feedback = snap.feedback;
   extState.plan = Array.isArray(snap.plan) ? snap.plan : null;
-  if (Array.isArray(snap.tabs)) extState.tabs = snap.tabs;
+  // The background's copy of the tab list can be older than the run list (run events carry tab ids only).
+  const fromRuns = lastRuns.find((x) => x.run === extState.run);
+  if (fromRuns && Array.isArray(fromRuns.tabs)) extState.tabs = fromRuns.tabs;
+  else if (Array.isArray(snap.tabs) && snap.tabs.every((x) => x && typeof x === 'object')) extState.tabs = snap.tabs;
   renderExtDock();
   refreshTab();
 }
@@ -318,16 +337,22 @@ function renderExtDock() {
     dock.appendChild(obRow);
   }
 
-  // Where the agent is working: that tab (click to go there) and the other tabs it has open.
-  const tabs = Array.isArray(extState.tabs) ? extState.tabs : [];
-  let work = tabs.find((x) => x.working) || (Number.isInteger(extState.tabId) ? tabs.find((x) => x.id === extState.tabId) || { id: extState.tabId } : null);
-  if (work && !work.title && !work.url) {
-    // Only the tab id is known (for example after the run ended): show the tab's own title, or no card
-    // once the tab is closed.
-    const meta = tabMeta.get(work.id);
-    if (meta === undefined) lookUpTab(work.id);
-    work = meta ? { ...meta, ...work, title: meta.title, url: meta.url } : null;
-  }
+  // Where the agent is working: that tab (click to go there) and the other tabs it has open. A tab known
+  // only by its id (for example after the run ended) shows the tab's own title, and nothing once it is closed.
+  const withMeta = (x) => {
+    if (x.title || x.url) return x;
+    const meta = tabMeta.get(x.id);
+    if (meta === undefined) lookUpTab(x.id);
+    return meta ? { ...meta, ...x, title: meta.title, url: meta.url } : null;
+  };
+  const live = (x) => (x && liveTab.has(x.id) ? { ...x, ...liveTab.get(x.id) } : x);
+  const tabs = (Array.isArray(extState.tabs) ? extState.tabs : [])
+    .map((x) => (Number.isInteger(x) ? { id: x } : x))
+    .filter((x) => x && Number.isInteger(x.id))
+    .map(withMeta)
+    .filter(Boolean)
+    .map(live);
+  const work = tabs.find((x) => x.working) || tabs.find((x) => x.id === extState.tabId) || (Number.isInteger(extState.tabId) ? live(withMeta({ id: extState.tabId })) : null);
   if (work) {
     const card = el('div', 'ext-work');
     card.id = 'extWorkTab';

@@ -260,7 +260,8 @@ function handleRunStatusChange(ev) {
     extState.handoff = stateVal === 'handoff' || obstacles.length > 0;
     extState.active = !['done', 'stopped', 'idle'].includes(stateVal);
     extState.obstacles = ['done', 'stopped', 'idle'].includes(stateVal) ? [] : obstacles;
-    if (Array.isArray(ev.tabs)) extState.tabs = ev.tabs;
+    // Run events carry tab ids only; the tab list with titles comes from the runs list (broadcast with every event).
+    if (Array.isArray(ev.tabs) && ev.tabs.every((x) => x && typeof x === 'object')) extState.tabs = ev.tabs;
 
     sendWs({
       type: 'run-status-update',
@@ -354,8 +355,7 @@ async function setup() {
   await chrome.sidePanel.setPanelBehavior({ openPanelOnActionClick: true }).catch(() => {});
   setLang((await loadSettings()).language);
   chrome.contextMenus.removeAll(() => {
-    chrome.contextMenus.create({ id: 'omni-ask', title: t('ctx.ask'), contexts: ['selection'] });
-    chrome.contextMenus.create({ id: 'omni-summarize', title: t('ctx.summarize'), contexts: ['page'] });
+    chrome.contextMenus.create({ id: 'omni-send', title: t('ctx.send'), contexts: ['selection'] });
   });
   chrome.alarms.create('omni-bridge', { periodInMinutes: 0.5 });
 }
@@ -367,16 +367,44 @@ chrome.runtime.onInstalled.addListener((details) => {
 });
 chrome.runtime.onStartup.addListener(setup);
 
-chrome.contextMenus.onClicked.addListener(async (info, tab) => {
-  const prompt =
-    info.menuItemId === 'omni-ask'
-      ? t('ctx.askPrompt', { text: info.selectionText })
-      : t('ctx.summarizePrompt');
-  const autoSend = info.menuItemId === 'omni-summarize';
-  // open() must run synchronously inside the user gesture.
-  chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
-  await chrome.storage.session.set({ pendingPrompt: { text: prompt, autoSend, windowId: tab.windowId, at: Date.now() } });
+chrome.contextMenus.onClicked.addListener((info, tab) => {
+  if (info.menuItemId !== 'omni-send') return;
+  // open() must run synchronously inside the user gesture; the panel then shows the message being delivered.
+  if (Number.isInteger(tab?.windowId)) chrome.sidePanel.open({ windowId: tab.windowId }).catch(() => {});
+  sendSelectionToAgent(info.selectionText, tab).catch(() => {});
 });
+
+// Right-click → "Send to the agent": the selected text goes, as a message from the user, to the agent
+// working in that tab (or else the one the side panel follows), the same way as the panel's message box.
+async function sendSelectionToAgent(selection, tab) {
+  const text = String(selection || '').replace(/\s+/g, ' ').trim().slice(0, 3000);
+  if (!text) return { ok: false, status: 'empty' };
+  const agents = (await activeRuns().catch(() => [])).filter((r) => r.mcp && r.state !== 'done');
+  const inTab = (r) => r.tabId === tab?.id || (Array.isArray(r.tabs) && r.tabs.some((x) => x.id === tab?.id));
+  const target = agents.find(inTab) || agents.find((r) => r.run === extState.run) || agents.find((r) => r.state !== 'idle') || agents[0];
+  if (!target) {
+    if (chrome.notifications) {
+      chrome.notifications
+        .create(`omni-noagent-${Date.now()}`, { type: 'basic', iconUrl: chrome.runtime.getURL('icons/icon128.png'), title: 'Omni Browser Agent', message: t('ctx.noAgent') })
+        .catch(() => {});
+    }
+    return { ok: false, status: 'no-agent' };
+  }
+  const page = String(tab?.title || tab?.url || '').replace(/^(?:🟠|🟡|⏸)\s+/, '');
+  const client = clientOfRun(target.run);
+  const payload = {
+    type: 'user-feedback',
+    id: `fb_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+    text: t('ctx.sendPrompt', { title: page, text }),
+    source: 'notch',
+    run: target.run,
+    ...(client ? { client } : {}),
+    ...(Number.isInteger(tab?.id) ? { tabId: tab.id } : {}),
+    ...(target.taskName ? { taskName: target.taskName } : {}),
+    ts: Date.now(),
+  };
+  return await dispatchWsFeedback(payload, inTab(target) ? tab.id : target.tabId);
+}
 
 chrome.notifications?.onClicked?.addListener(async (notifId) => {
   let tabId = tabForNotification(notifId);
@@ -503,6 +531,16 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
     // Test hook: only the extension's own pages (not scripts injected into web pages) may age a run.
     if (sender?.id !== chrome.runtime.id || !String(sender?.url || '').startsWith(chrome.runtime.getURL(''))) return;
     debugAgeRun(String(msg.run || ''), msg.ms).then(sendResponse, () => sendResponse('error'));
+    return true;
+  }
+  if (msg.type === 'debug-ctx-send') {
+    // Test hook for the right-click menu, which tests cannot click.
+    if (sender?.id !== chrome.runtime.id || !String(sender?.url || '').startsWith(chrome.runtime.getURL(''))) return;
+    chrome.tabs
+      .get(msg.tabId)
+      .catch(() => null)
+      .then((tab) => sendSelectionToAgent(msg.text, tab))
+      .then(sendResponse, (e) => sendResponse({ ok: false, error: e?.message || 'error' }));
     return true;
   }
   if (msg.type === 'debug-client-gone') {
@@ -697,9 +735,9 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
   if (msg.type === 'settings-changed') {
     loadSettings().then((s) => {
-      const before = t('ctx.ask');
+      const before = t('ctx.send');
       setLang(s.language);
-      if (t('ctx.ask') !== before) setup();
+      if (t('ctx.send') !== before) setup();
     });
     if (ws && ws.readyState === WebSocket.OPEN && currentUrl === targetUrlCache) sendHello(ws);
     reconnectSoon(100);

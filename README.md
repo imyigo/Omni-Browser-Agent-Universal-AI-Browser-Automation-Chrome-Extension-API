@@ -28,29 +28,36 @@ omni-agent/
 ```
 
 ## 1. Install the extension
+```bash
+git clone https://github.com/imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API.git omni-agent
+```
+- **From source:** open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and pick the `omni-agent/extension` folder.
 - **Chrome Web Store:** coming soon.
-- **From source:** open `chrome://extensions`, enable **Developer mode**, click **Load unpacked** and pick the `extension` folder.
 
 Open the panel with the toolbar icon or **Alt+Shift+A**.
 
 ### The side panel
 - **Local AI apps (MCP):** **Scan** lists the AI apps on this computer; **Connect** adds `omni-browser` to that app's MCP config (click again to remove it). Scanning needs the bridge (below); the panel offers its installer.
 - **Live activity:** while an agent works, the panel shows who is working, its steps, its messages (`update_user`) and its plan, with **Pause**, **Stop** and a message box. The **working tab** card shows the tab it acts in (title, site, whether it is the tab you are looking at) with a **Go to tab** button, and its other tabs as chips.
+- **Right-click → Send to the agent:** select text on a page and send it to the agent working in Chrome, as if you had typed it in the message box.
 - **Connected browsers** and **Settings** (browser name, language, pointer, screenshots after each action, human pace, background work, tab groups).
 
 ## 2. Run the bridge
-
+The bridge starts by itself when an AI app connected over MCP starts. To run it on its own:
 ```bash
-npx omni-browser-agent
+node omni-agent/mcp/server.js
 ```
-(From a clone: `node mcp/server.js broker`.) The panel connects automatically — the dot in the header turns green and the toolbar badge shows **MCP**.
+Without a clone: `npx -y github:imyigo/Omni-Browser-Agent-Universal-AI-Browser-Automation-Chrome-Extension-API` (the package is not on the npm registry, so `npx omni-browser-agent` does not work). The panel's **Download installer** sets the bridge up as a background service that starts with your computer.
+
+The panel connects automatically — the dot in the header turns green and the toolbar badge shows **MCP**. Commands (run in the `omni-agent` folder):
 
 | Command | What it does |
 |---|---|
-| `npx omni-browser-agent agents` | List AI apps found on this computer |
-| `npx omni-browser-agent trust <extension-id>` | Pair a Chrome Web Store install without a token (the id is shown at the bottom of Settings) |
-| `npx omni-browser-agent token` | Token for remote browsers and the HTTP API |
-| `npx omni-browser-agent reload` | Reload the extension in connected browsers (development) |
+| `node mcp/server.js agents` | List AI apps found on this computer |
+| `node mcp/server.js trust <extension-id>` | Pair a Chrome Web Store install without a token (the id is shown at the bottom of Settings) |
+| `node mcp/server.js token` | Token for remote browsers and the HTTP API |
+| `node mcp/server.js reload` | Reload the extension in connected browsers |
+| `node mcp/server.js install [extension-id]` / `uninstall` | Install or remove the background service (it runs this folder's bridge) |
 
 An unpacked extension loaded from this repository is recognised automatically (by its id and `chrome-extension://` origin) — no token needed on the same computer.
 
@@ -84,36 +91,36 @@ Settings → **This browser · Router**: give each Chrome profile a name (e.g. `
 - You solve it in the tab. With `wait_for_handoff`, the agent continues by itself as soon as the check is gone; you can also press **Done / Resume** in the panel or on the page.
 
 ## 3. Connect external AI tools (MCP)
+The easiest way: side panel → **Local AI apps** → **Connect** next to the app. By hand, point the app at `mcp/server.js` in your `omni-agent` folder (use its full path):
 
 **Claude Code**
 ```bash
-claude mcp add omni-browser -- npx -y omni-browser-agent
+claude mcp add omni-browser -- node /path/to/omni-agent/mcp/server.js
 ```
 
 **Codex** (`~/.codex/config.toml`)
 ```toml
 [mcp_servers.omni-browser]
-command = "npx"
-args = ["-y", "omni-browser-agent"]
+command = "node"
+args = ["/path/to/omni-agent/mcp/server.js"]
 ```
 
-**Cursor / Claude Desktop / Antigravity / Gemini CLI / Windsurf** (`mcpServers` JSON)
+**Cursor / Claude Desktop / Antigravity / Gemini CLI / Windsurf** (`mcpServers` JSON; Antigravity: `~/.gemini/antigravity/mcp_config.json`)
 ```json
 {
   "mcpServers": {
-    "omni-browser": { "command": "npx", "args": ["-y", "omni-browser-agent"] }
+    "omni-browser": { "command": "node", "args": ["/path/to/omni-agent/mcp/server.js"] }
   }
 }
 ```
-(From a clone, use `"command": "node", "args": ["/path/to/omni-agent/mcp/server.js"]`.)
 
 - **Several tools at once:** the first process takes `127.0.0.1:17333` and becomes the broker; others relay through it. If it exits, another takes over.
 - **Several browsers/profiles:** each connects under its own name; `browsers_list` / `browser_select` choose. By default the most recently used browser is picked.
 
 ### HTTP API
 ```bash
-npx omni-browser-agent            # keep the bridge running
-TOKEN=$(npx omni-browser-agent token)
+node mcp/server.js &              # keep the bridge running
+TOKEN=$(node mcp/server.js token)
 curl -X POST http://127.0.0.1:17333/call -H "Authorization: Bearer $TOKEN" \
   -H "content-type: application/json" -d '{"name":"get_page_text","input":{}}'
 ```
@@ -123,6 +130,18 @@ Endpoints: `GET /health`, `GET /tools`, `GET /browsers`, `GET /agents`, `POST /c
 - The bridge listens on `127.0.0.1` only. HTTP requests and other MCP processes need the token; the extension connection is accepted without a token only for trusted extension ids. Requests carrying a web (`http/https`) `Origin` are rejected, so websites cannot reach your bridge.
 - For a browser on another machine, prefer an SSH tunnel: `ssh -L 17333:127.0.0.1:17333 server`. If you must, `OMNI_HOST=0.0.0.0` exposes it; the token is then the only protection.
 - Environment: `OMNI_PORT` (17333), `OMNI_HOST`, `OMNI_TOKEN`, `OMNI_CALL_TIMEOUT_MS`.
+
+## Updating
+```bash
+cd omni-agent
+git pull
+```
+Then:
+1. **Reload the extension:** `chrome://extensions` → the reload button on Omni Browser Agent (or `node mcp/server.js reload` while the bridge is running). Update the folder in place: Chrome derives an unpacked extension's id from its folder, so loading a copy from another folder starts over with new settings.
+2. **Restart the bridge:** restart the `omni-browser` MCP server in your AI app (or restart the app). If you installed the background service, run `node mcp/server.js install` again; on Windows, first end the old `node … server.js` process (Task Manager), because the old bridge keeps the port until it exits.
+3. **Check:** `curl -s http://127.0.0.1:17333/health` shows the bridge `version`; the `browsers_list` tool and the panel's browser list show the extension version. Both should match `extension/manifest.json`.
+
+If your AI app's MCP config runs `npx …` or a copy in `~/.omni-browser-agent/runtime`, change it to `node /path/to/omni-agent/mcp/server.js`; otherwise the app keeps starting the old bridge.
 
 ## Tools
 Page: `read_page`, `find`, `get_page_text`, `screenshot`, `click`, `type`, `key`, `form_input`, `scroll`, `hover`, `drag`, `upload_file`, `dismiss_popups`, `dialog`, `navigate`, `wait`, `javascript`, `read_console`, `read_network`.

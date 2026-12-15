@@ -1,71 +1,83 @@
-import { loadSettings, saveSettings, newProfile, newLocalProfile } from './lib/storage.js';
-import { t, setLang } from './lib/i18n.js';
+import { loadSettings } from './lib/storage.js';
+import { t, setLang, getLang } from './lib/i18n.js';
 import { installCommand, downloadInstaller, detectOS } from './lib/installer.js';
 
+// First-run page: install the local bridge, then connect the AI apps found on this computer (same flow as the panel).
 const $ = (id) => document.getElementById(id);
-let settings;
 let lastBridge = null;
-let directLocal = [];
+let port = null;
+let asked = false;
 
-async function scanDirectLocal() {
+function localPort() {
+  if (port) return port;
+  port = chrome.runtime.connect({ name: 'omni-local' });
+  port.onDisconnect.addListener(() => (port = null));
+  return port;
+}
+
+function detect(refresh = false) {
   try {
-    directLocal = (await chrome.runtime.sendMessage({ type: 'scan-local-servers' })) || [];
-  } catch {
-    directLocal = [];
-  }
+    localPort().postMessage({ type: 'detect', refresh });
+  } catch {}
 }
 
 function renderStatus() {
   const on = lastBridge?.state === 'on';
-  const dot = $('dot');
-  dot.className = 'dot ' + (lastBridge?.state || 'off');
+  $('dot').className = 'dot ' + (lastBridge?.state || 'off');
   $('statusText').textContent = on ? t('setup.connected') : t('setup.notConnected');
   $('installBlock').classList.toggle('hidden', on);
 }
 
-function renderAgents() {
+function note(text) {
+  const p = document.createElement('p');
+  p.className = 'muted';
+  p.textContent = text;
+  return p;
+}
+
+function renderApps() {
   const box = $('agentsList');
   box.innerHTML = '';
-  const list = lastBridge?.state === 'on' ? lastBridge.agents || [] : directLocal;
+  if (lastBridge?.state !== 'on') {
+    box.appendChild(note(t('setup.waitingBridge')));
+    return;
+  }
+  if (!lastBridge.agents) {
+    if (!asked) {
+      asked = true;
+      detect(true);
+    }
+    box.appendChild(note(t('set.scanning')));
+    return;
+  }
+  const list = lastBridge.agents.filter((a) => a.mode === 'mcp');
   if (!list.length) {
-    const p = document.createElement('p');
-    p.className = 'muted';
-    p.textContent = lastBridge?.state === 'on' ? t('set.noneFound') : t('setup.waitingBridge');
-    box.appendChild(p);
+    box.appendChild(note(t('set.noneFound')));
     return;
   }
   for (const a of list) {
-    if (a.mode === 'mcp') continue;
     const row = document.createElement('div');
     row.className = 'item';
     const meta = document.createElement('div');
     const title = document.createElement('b');
     title.textContent = a.name;
     const sub = document.createElement('small');
-    sub.textContent = [a.version, a.noteKey ? t(a.noteKey, { id: a.id }) : a.note].filter(Boolean).join(' · ');
+    sub.textContent = a.noteKey ? t(a.noteKey, { id: a.id }) : a.note || '';
     meta.append(title, sub);
+    const connected = !!a.configured;
     const btn = document.createElement('button');
-    btn.className = 'btn';
-    const exists =
-      a.mode === 'local'
-        ? settings.profiles.some((p) => p.kind === 'local' && p.agent === a.id)
-        : settings.profiles.some((p) => p.preset === a.preset && p.baseUrl === a.baseUrl);
-    btn.textContent = exists ? t('set.added') : t('set.add');
-    btn.disabled = exists;
-    btn.onclick = async () => {
-      let p;
-      if (a.mode === 'local') {
-        p = newLocalProfile(a);
-      } else {
-        p = newProfile(a.preset);
-        p.name = a.name || p.name;
-        p.baseUrl = a.baseUrl || p.baseUrl;
-        p.model = a.models?.[0] || '';
+    btn.className = connected ? 'btn' : 'btn primary';
+    btn.textContent = connected ? t('set.mcpConnected') : t('set.mcpConfig');
+    btn.title = connected ? t('set.mcpDisconnectTitle') : t('set.mcpConfigTitle');
+    btn.dataset.app = a.id;
+    btn.onclick = () => {
+      btn.disabled = true;
+      btn.textContent = '…';
+      try {
+        localPort().postMessage({ type: 'configure-mcp', appId: a.id, remove: connected });
+      } catch {
+        btn.disabled = false;
       }
-      settings.profiles.push(p);
-      settings.activeProfileId = p.id;
-      await saveSettings(settings);
-      renderAgents();
     };
     row.append(meta, btn);
     box.appendChild(row);
@@ -76,16 +88,16 @@ async function refresh() {
   try {
     lastBridge = await chrome.runtime.sendMessage({ type: 'bridge-status' });
   } catch {}
-  if (lastBridge?.state !== 'on') await scanDirectLocal();
   renderStatus();
-  renderAgents();
+  renderApps();
 }
 
 async function init() {
-  settings = await loadSettings();
+  const settings = await loadSettings();
   setLang(settings.language);
   const os = detectOS();
   const cmd = installCommand(chrome.runtime.id);
+  document.documentElement.lang = getLang();
   document.title = t('setup.title');
   $('title').textContent = t('setup.title');
   $('subtitle').textContent = t('setup.subtitle');
@@ -93,14 +105,19 @@ async function init() {
   $('downloadBtn').textContent = t('setup.downloadBtn');
   $('copyCmdBtn').textContent = t('setup.copyCmd');
   $('openPanelBtn').textContent = t('setup.openPanel');
-  $('agentsTitle').textContent = t('set.aiCard');
+  $('agentsTitle').textContent = t('hub.appsCard');
   $('scanBtn').textContent = t('set.scan');
   $('cmdBox').textContent = cmd;
   $('extIdLabel').textContent = `ID: ${chrome.runtime.id}`;
-  $('apiHint').textContent = t('setup.apiHint');
+  $('apiHint').textContent = t('setup.nextHint');
 
   const steps = os === 'mac' ? [t('setup.step1Mac'), t('setup.step2')] : [t('setup.step1Other'), t('setup.step2')];
-  $('stepsList').innerHTML = steps.map((s) => `<li>${s}</li>`).join('');
+  $('stepsList').innerHTML = '';
+  for (const s of steps) {
+    const li = document.createElement('li');
+    li.textContent = s;
+    $('stepsList').appendChild(li);
+  }
 
   $('downloadBtn').onclick = () => {
     const file = downloadInstaller(chrome.runtime.id);
@@ -121,22 +138,19 @@ async function init() {
   $('scanBtn').onclick = async () => {
     $('scanBtn').disabled = true;
     await refresh();
-    if (lastBridge?.state === 'on') {
-      try {
-        const port = chrome.runtime.connect({ name: 'omni-local' });
-        port.postMessage({ type: 'detect', refresh: true });
-        setTimeout(() => port.disconnect(), 1000);
-      } catch {}
-    }
+    if (lastBridge?.state === 'on') detect(true);
     setTimeout(() => ($('scanBtn').disabled = false), 800);
   };
 
   chrome.runtime.onMessage.addListener((msg) => {
     if (msg?.type === 'bridge-update') {
+      const wasOn = lastBridge?.state === 'on';
       lastBridge = msg.status;
+      if (!wasOn && lastBridge?.state === 'on') asked = false;
       renderStatus();
-      renderAgents();
+      renderApps();
     }
+    if (msg?.type === 'mcp-configured') detect(true);
   });
 
   await refresh();

@@ -4,8 +4,8 @@
 //     across page loads;
 //  B. one stable tab group per agent: quiet (idle) between tasks, the same tab and group on the next
 //     call, no new groups; a restarted MCP process takes over its tabs; the user's rename and ungroup win;
-//  C. several tabs at once: tabs_create in the same group, tabs_list marks, acting on a tab by id, and
-//     the side panel card with the working tab and the agent's other tabs;
+//  C. several tabs at once: tabs_create in the same group, tabs_list marks, acting on a tab by id, the
+//     side panel card with the working tab and the agent's other tabs, and right-click "Send to the agent";
 //  D. CAPTCHA: the agent hands over instead of solving it; the group, the notch and the panel say so,
 //     and wait_for_handoff resumes by itself once the check is gone.
 // Run: node tests/workspace.js   (CHROME=/path/to/chrome to pick the browser)
@@ -266,6 +266,16 @@ function startMcp(clientName) {
     check('clicking the other tab chip switches to it', !!(await waitFor(async () => (await tabInfo(T1)).active, 3000)));
     await evalIn(panel, `document.getElementById('extWorkGo').click()`);
     check('"Go to tab" switches to the working tab', !!(await waitFor(async () => (await tabInfo(T2)).active, 3000)));
+
+    // Right-click "Send to the agent" on selected text (tests cannot click the menu: the extension's test hook runs it).
+    const sent = await evalIn(panel, `chrome.runtime.sendMessage({type:'debug-ctx-send', tabId:${T1}, text:'Bu fiyatı   kontrol et'})`);
+    check('right-click: the selected text goes to the agent of that tab', sent?.ok === true, JSON.stringify(sent));
+    await sleep(400);
+    r = await mc.call('get_page_text', { tabId: T1 });
+    check('the agent gets it as a message from the user, with the page title', /Bu fiyatı kontrol et/.test(txt(r)) && /Workspace 2/.test(txt(r)) && /USER FEEDBACK/i.test(txt(r)), txt(r).slice(0, 300));
+    check('the side panel lists the sent message', /Bu fiyatı kontrol et/.test(await dockText()), (await dockText()).slice(0, 200));
+    const dk = await dockText();
+    check('after run updates the tab card still shows titles (never bare ids)', !/#undefined|#\d{3,}/.test(dk) && /Workspace 3/.test(dk) && /pressed 2|Workspace 2/.test(dk), dk.slice(0, 240));
 
     // ---------------------------------------------------------------- D. CAPTCHA: hand over, never solve
     r = await mc.call('navigate', { url: BASE + '/captcha-gate' });

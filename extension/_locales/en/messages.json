@@ -1,7 +1,7 @@
 {
   "extName": { "message": "Omni Browser Agent: AI Automation for Any Model" },
   "extShortName": { "message": "Omni Agent" },
-  "extDescription": { "message": "AI agent in your side panel: browse, click and fill forms with any model. Cloud APIs, local AI or MCP tools like Claude Code." },
+  "extDescription": { "message": "Let AI apps like Antigravity, Claude Code and Cursor use your real Chrome over MCP. You see every step and stay in control." },
   "actionTitle": { "message": "Open Omni Browser Agent" },
   "cmdOpen": { "message": "Open the Omni panel" }
 }

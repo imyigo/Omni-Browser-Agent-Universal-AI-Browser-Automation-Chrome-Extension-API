@@ -185,7 +185,7 @@ async function waitFor(fn, timeout = 10000, step = 100) {
     extWs.send(
       JSON.stringify({
         type: 'hello',
-        version: '1.4.0',
+        version: '1.4.1',
         browser: { id: 'br-compat-1', label: 'Compat Chrome', model: 'mock-gpt', os: 'win' },
         tools: [],
       }),
